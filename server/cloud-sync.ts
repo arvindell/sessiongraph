@@ -188,7 +188,7 @@ export async function cloudSync(store: SessionGraphStore, options: Selection, tr
   // Source filters on the visible library include linked app threads. An upload
   // selection must only include histories from the explicitly named sources.
   const selected = filterSessions(all, { directory: options.directory }).filter(s =>
-    (!options.sources?.length || options.sources.includes(s.source ?? 'opencode')) &&
+    (!options.sources || options.sources.includes(s.source ?? 'opencode')) &&
     (!options.session || s.id === options.session));
   if (options.session && !selected.length) invalid('Session not found in the selection.');
   const ready = (s: Session) => !!checkpoint(s) && s.coverage?.history !== 'pending' &&

@@ -151,7 +151,8 @@ export async function runSync(library: LibraryService, options: SyncOptions, io:
   const local = dryRun || options.none ? undefined :
     await foreground(store, () => refresh(library, requested, io));
   if (!targets.length) {
-    const preview = dryRun ? await cloudSync(store, { dryRun: true, tools: false, sources: (options.source as string[]) ?? store.selected() }) : undefined;
+    const sources = store.selected().filter(id => !requested || requested.includes(id));
+    const preview = dryRun ? await cloudSync(store, { dryRun: true, tools: false, sources }) : undefined;
     return { ...local, workspaces, dryRun, preview };
   }
   if (generation !== store.setting('cloudGeneration')) invalid('Sync settings changed. Try again.');

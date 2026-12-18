@@ -296,3 +296,13 @@ test('a source-filtered sync skips unrelated workspaces without marking them unh
   assert.notEqual((await cli('sync', '--to', 'work', '--source', 'codex')).exit, 0);
   assert.equal((await cli('status', '--to', 'work')).data.workspaces[0].error, undefined);
 });
+
+test('a local preview with all sources removed excludes retained histories', async t => {
+  const { open, cli } = await fixture(t);
+  const store = open();
+  t.after(() => store.close());
+  store.upsert({ session: blankSession('codex', 'one'), revision: '1', locator: {} });
+  store.setting('selected', []);
+  assert.equal((await cli('sync', '--local', '--dry-run')).data.preview.selected, 0);
+  assert.equal(store.allSessions().length, 1);
+});
