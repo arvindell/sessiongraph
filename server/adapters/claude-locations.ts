@@ -38,6 +38,19 @@ interface ScanOptions {
   pruned?: string[];
 }
 
+const pendingWarning = 'Claude Code: Computer-wide history search is still in progress. Refresh sessions to continue; known locations are imported now.';
+
+async function hasHistory(home: string, skipped?: Set<string>) {
+  const directory = async (path: string) => {
+    try { return (await lstat(path)).isDirectory(); }
+    catch (error) {
+      if (!['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code || '')) skipped?.add(path);
+      return false;
+    }
+  };
+  return await directory(home) && (await directory(join(home, 'projects')) || await directory(join(home, 'transcripts')));
+}
+
 /**
  * Directory names only: never opens settings, credentials, or arbitrary files.
  * A cached, resumable walk bounds each request without silently restricting
@@ -51,16 +64,22 @@ export function createClaudeLocationScanner(options: ScanOptions) {
   let queue: { path: string; offset: number }[] = [], index = 0;
   let visited = new Set<string>(), skipped = new Set<string>(), initialized = false, finishedAt: number | undefined;
   let last: ClaudeLocations | undefined, lastAt = -Infinity, job: Promise<ClaudeLocations> | undefined;
-  async function scan(): Promise<ClaudeLocations> {
+  const sliceMs = options.sliceMs ?? 2_000;
+  async function scan(found: string[]): Promise<ClaudeLocations> {
     const started = now();
-    if (!initialized || finishedAt !== undefined && started - finishedAt >= (options.refreshMs ?? 300_000)) {
-      queue = [...new Set([dirname(options.preferredHome()), ...await options.roots()])].map(path => ({ path: resolve(path), offset: 0 }));
-      index = 0; visited = new Set(); skipped = new Set(); initialized = true; finishedAt = undefined;
-    }
-    // Probe the active home even while a computer-wide scan is still pending.
+    const restart = !initialized || finishedAt !== undefined && started - finishedAt >= (options.refreshMs ?? 300_000);
+    if (restart) skipped = new Set();
+    // Revalidate known locations first, so even a slow volume cannot delay
+    // imports from homes already found on earlier passes.
     homes.add(resolve(options.preferredHome()));
+    const known = new Set(homes);
+    for (const home of known) if (await hasHistory(home, skipped)) found.push(home);
+    if (restart) {
+      queue = [...new Set([dirname(options.preferredHome()), ...await options.roots()])].map(path => ({ path: resolve(path), offset: 0 }));
+      index = 0; visited = new Set(); initialized = true; finishedAt = undefined;
+    }
     let entries = 0;
-    const budget = options.maxEntries ?? 100_000, deadline = started + (options.sliceMs ?? 2_000);
+    const budget = options.maxEntries ?? 100_000, deadline = started + sliceMs;
     while (index < queue.length && entries < budget && now() < deadline) {
       const item = queue[index], path = item.path;
       if (excluded.has(path)) { index++; continue; }
@@ -98,18 +117,9 @@ export function createClaudeLocationScanner(options: ScanOptions) {
     index = 0;
     const pending = queue.length > 0;
     if (!pending && finishedAt === undefined) finishedAt = now();
-    // Recheck known homes on every slice. Missing locations never erase imports.
-    const found: string[] = [];
-    for (const home of homes) {
-      try { if (!(await lstat(home)).isDirectory()) continue; }
-      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') skipped.add(home); continue; }
-      for (const name of ['projects', 'transcripts']) {
-        try { if ((await lstat(join(home, name))).isDirectory()) { found.push(home); break; } }
-        catch (error) { if (!['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code || '')) skipped.add(join(home, name)); }
-      }
-    }
+    for (const home of homes) if (!known.has(home) && await hasHistory(home, skipped)) found.push(home);
     const warnings: string[] = [];
-    if (pending) warnings.push('Claude Code: Computer-wide history search is still in progress. Refresh sessions to continue; known locations are imported now.');
+    if (pending) warnings.push(pendingWarning);
     if (skipped.size) warnings.push(`Claude Code: Computer-wide search skipped ${skipped.size} unreadable or protected locations. OS permissions were not changed; use an accessible copy or a custom history path for missing sessions.`);
     return { homes: found, warnings, pending };
   }
@@ -122,7 +132,16 @@ export function createClaudeLocationScanner(options: ScanOptions) {
     if (job) return job;
     // Share a slice between detection, discovery, and concurrent libraries.
     if (last && now() - lastAt < 1_000) return Promise.resolve(last);
-    job = scan().then(result => { last = result; lastAt = now(); return result; }).finally(() => { job = undefined; });
+    // A filesystem call itself can outlast the slice. Return a snapshot at
+    // the deadline, but keep just one walk until that call actually settles.
+    const found: string[] = [];
+    let timer: NodeJS.Timeout;
+    const deadline = new Promise<ClaudeLocations>(resolve => {
+      timer = setTimeout(() => resolve({ homes: [...found], warnings: [pendingWarning], pending: true }), sliceMs);
+    });
+    const walk = scan(found).then(result => { last = result; lastAt = now(); return result; })
+      .finally(() => { clearTimeout(timer); job = undefined; });
+    job = Promise.race([walk, deadline]);
     return job;
   };
 }
@@ -136,5 +155,7 @@ export async function claudeLocations(reuse = false): Promise<ClaudeLocations> {
   // Explicit configuration narrows the scan and remains library-isolated.
   const configured = sourcePath('claude-code') || process.env.CLAUDE_CONFIG_DIR;
   if (configured) return { homes: [resolve(configured)], warnings: [], pending: false };
+  // Availability checks (including doctor) only need one usable home.
+  if (reuse && await hasHistory(activeClaudeHome())) return { homes: [activeClaudeHome()], warnings: [], pending: false };
   return scanComputer(reuse);
 }

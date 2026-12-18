@@ -72,6 +72,43 @@ test('time budgets pause directory enumeration without capping discovery depth',
   assert.ok(found.homes.includes(dirname(deep)));
 });
 
+test('a stalled directory cannot hold the import lock or start overlapping Claude scans', async t => {
+  const root = await fixture(t), current = join(root, 'alice', '.claude');
+  await mkdir(join(current, 'projects'), { recursive: true });
+  let entered!: () => void, release!: () => void;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  let opened = 0;
+  const scan = createClaudeLocationScanner({
+    roots: async () => [root], preferredHome: () => current, sliceMs: 50, now: () => 0,
+    openDirectory: (async (path: string) => {
+      opened++;
+      entered();
+      await blocked;
+      return opendir(path);
+    }) as typeof opendir,
+  });
+  const store = new SessionGraphStore(':memory:');
+  const importer = new Importer(store, [createClaudeAdapter(scan, () => current)]);
+  t.after(() => store.close());
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  importer.start(['claude-code']);
+  try {
+    await started;
+    t.mock.timers.tick(51);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal((await Promise.race([scan(), Promise.resolve(null)]))?.pending, true);
+    assert.deepEqual((await scan()).homes, [current]);
+    await importer.settled();
+    assert.equal(store.importActive(), false);
+    assert.match(importer.status.warnings!.join(' '), /still in progress/);
+    assert.equal(opened, 1);
+  } finally {
+    release();
+    await importer.settled();
+  }
+});
+
 test('completed scans restart after five minutes even when sources are checked frequently', async t => {
   const root = await fixture(t), current = join(root, 'alice', '.claude'), added = join(root, 'new-user', '.claude');
   await mkdir(join(current, 'projects'), { recursive: true });

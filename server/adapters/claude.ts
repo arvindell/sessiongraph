@@ -84,7 +84,7 @@ const sdkClaudeAdapter: SessionAdapter = {
     const listing = await historyFiles(homes().map(home => join(home, 'projects')), p => {
       const parts = p.split('/');
       return parts.length === 2 && parts[1].endsWith('.jsonl') && claudeSessionID(parts[1].slice(0, -6));
-    });
+    }, directory => !directory.includes('/'));
     warnings.push(...listing.warnings);
     const files = new Map<string, { path: string; children: string; home: string; modified: number }>();
     let unreadable = 0;
