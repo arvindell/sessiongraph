@@ -5,11 +5,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { blankMessage, blankSession } from '../server/adapters/common';
-import { BackgroundCloud, configureCloud } from '../server/background-cloud';
+import { BackgroundCloud, backgroundStatus, configureCloud, syncCheckpoints } from '../server/background-cloud';
 import { runCli } from '../server/cli';
 import { LibraryService } from '../server/library-service';
 import { codexAdapter } from '../server/adapters/codex';
-import { identifyLegacy, saveGrants, workspaceList } from '../server/cloud-workspaces';
+import { connections, identifyLegacy, progressKey, saveGrants, workspaceList } from '../server/cloud-workspaces';
 import { fingerprint } from '../server/library-query';
 import { SessionGraphStore } from '../server/store';
 
@@ -258,4 +258,25 @@ test('first sync guides setup; later runs reuse only approved destinations and h
   assert.equal((await cli('logout', 'work')).exit, 0);
   assert.deepEqual(worker, ['enable', 'disable', 'enable', 'disable']);
   assert.equal((await cli('status')).data.workspaces[0].mode, 'manual');
+});
+
+test('the CLI and app ignore upload progress abandoned by a previous lease owner', async t => {
+  const { open, cli } = await fixture(t);
+  const store = open(), personal = grant('personal');
+  t.after(() => store.close());
+  saveGrants(store, undefined, [personal]);
+  store.setting('selected', ['codex']);
+  await configureCloud(store, ['codex'], false, undefined, async () => ({ mode: 'all', version: random(), ids: [] }));
+  const lease = { owner: random(), pid: process.pid, at: Date.now() };
+  store.setting('backgroundOwner', lease);
+  store.setting(progressKey(personal.id), { syncedAt: 123 });
+  const checkpoints = syncCheckpoints(store, personal.id, connections(store)[0].key, false, () => true);
+  checkpoints.pending(blankSession('codex', 'stream'), 'revision');
+  assert.equal((await cli('status')).data.workspaces[0].state, 'syncing');
+  assert.equal(backgroundStatus(store).cloud?.uploading, true);
+  store.setting('backgroundOwner', { ...lease, owner: random() });
+  const status = (await cli('status')).data.workspaces[0];
+  assert.equal(status.state, 'ready');
+  assert.equal(status.syncedAt, 123);
+  assert.ok(!backgroundStatus(store).cloud?.uploading);
 });

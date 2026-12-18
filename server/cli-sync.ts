@@ -1,5 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import { syncCheckpoints } from './background-cloud';
+import { syncCheckpoints, syncProgress } from './background-cloud';
 import { changeProjects } from './cloud-projects';
 import { cloudClient, cloudSync } from './cloud-sync';
 import { changeConnections, connections, legacy, progressKey, readToken, workspace, type Connection } from './cloud-workspaces';
@@ -11,7 +11,6 @@ import { choose, chooseSources, setupPlan, type Ask, type SyncOptions } from './
 import type { ManageWorker } from './sync-worker';
 
 interface SyncIO { ask?: Ask; progress?: (message: string) => void; signal?: AbortSignal; manage?: ManageWorker }
-type Progress = { syncedAt?: number; uploading?: boolean; blocked?: number; error?: string };
 type Result = Partial<Awaited<ReturnType<typeof cloudSync>>> & { slug: string; mode: string; error?: string };
 const mode = (w: Connection) => w.auto ? 'automatic' : w.manual ? 'manual' : 'unconfigured';
 export const automatic = (store: SessionGraphStore) => !!legacy(store) || connections(store).some(w => w.auto);
@@ -21,15 +20,14 @@ export function syncStatus(store: SessionGraphStore, slug?: string) {
   const selected = store.selected(), autoImport = store.autoImportEnabled();
   const sources = selected.map(id => ({ id, ...store.sourceInfo(id) }));
   const owner = activeLease(store, 'backgroundOwner');
-  const foreground = activeLease(store, 'foregroundSync');
   const histories = Number(store.db.prepare('SELECT count(*) n FROM sessions').get()!.n);
   const workspaces = connections(store).filter(w => !slug || slug === w.slug).map(w => {
     const config = w.auto ?? w.manual;
-    const progress = store.setting<Progress>(progressKey(w.id));
+    const progress = syncProgress(store, w.id);
     const sources = config?.sources.filter(s => selected.includes(s)) ?? [];
     const expired = w.expires <= Date.now();
     const state = expired ? 'expired' : !config ? 'unconfigured' : !sources.length || w.auto && !autoImport ? 'paused'
-      : progress?.error ? 'error' : progress?.uploading && (owner || foreground) ? 'syncing' : w.auto && !owner ? 'stopped' : 'ready';
+      : progress?.error ? 'error' : progress?.uploading ? 'syncing' : w.auto && !owner ? 'stopped' : 'ready';
     return { slug: w.slug, mode: mode(w), state, sources, projects: config?.projects, semantic: config?.semantic, expires: w.expires,
       syncedAt: progress?.syncedAt, blocked: progress?.blocked, error: progress?.error };
   });
@@ -78,7 +76,7 @@ async function upload(store: SessionGraphStore, target: Connection, options: Syn
     return generation === store.setting('cloudGeneration') && sources.every(s => active.includes(s));
   };
   const semantic = !!(options.semantic || saved?.semantic && store.setting<{ enabled: boolean }>('semantic')?.enabled);
-  const previous = store.setting<Progress>(progress);
+  const previous = syncProgress(store, id);
   const base = { slug, mode: token ? 'one-time' : mode(target) };
   try {
     if (!sources.length) throw new LibraryError('SYNC_SOURCES', 'No approved sources selected. Run ssg sync --configure.');
@@ -122,7 +120,7 @@ export async function runSync(library: LibraryService, options: SyncOptions, io:
       const entry = entries.find(w => w.slug === slug)!;
       entry.manual = entry.auto ?? entry.manual;
       entry.auto = undefined;
-      store.setting(progressKey(entry.id), { syncedAt: store.setting<Progress>(progressKey(entry.id))?.syncedAt });
+      store.setting(progressKey(entry.id), { syncedAt: syncProgress(store, entry.id)?.syncedAt });
     });
     workspaces.push({ slug: target.slug, mode: 'manual' });
     return { workspaces, serviceError: await reconcileWorker(store, io.manage) };

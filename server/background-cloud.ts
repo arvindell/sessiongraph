@@ -10,19 +10,30 @@ import { activeLease } from './sync-lease';
 import { changeConnections, clearWorkspace, connections, credential, destination, legacy, progressKey, readToken,
   workspace, workspaceList, type Configuration } from './cloud-workspaces';
 
-interface Progress { syncedAt?: number; blocked?: number; error?: string; uploading?: boolean }
+interface Progress { syncedAt?: number; blocked?: number; error?: string; uploading?: string }
+
+/** An interrupted sync can leave progress in SQLite. Only its own live
+ * lease can vouch for an upload, even if the OS reuses the process ID. */
+export function syncProgress(store: SessionGraphStore, space?: string) {
+  const progress = store.setting<Progress>(progressKey(space));
+  if (!progress) return;
+  const { uploading, ...rest } = progress;
+  const active = !!uploading && (activeLease(store, 'foregroundSync') ?? activeLease(store, 'backgroundOwner'))?.owner === uploading;
+  return { ...rest, uploading: active || undefined };
+}
+
 export function backgroundStatus(store: SessionGraphStore, slug?: string) {
   const workspaces = workspaceList(store);
   const target = slug !== undefined ? workspace(store, slug) : !legacy(store) ? connections(store)[0] : undefined;
   const config = target ? target.auto : legacy(store);
   const status = (c: Configuration, id?: string) => ({
-    sources: c.sources, semantic: c.semantic, ...store.setting<Progress>(progressKey(id)),
+    sources: c.sources, semantic: c.semantic, ...syncProgress(store, id),
   });
   return {
     autoImport: store.autoImportEnabled(), selected: store.selected(), importRevision: store.setting('importRevision'),
     tokenAvailable: !!target || Boolean(process.env.SESSIONGRAPH_CLOUD_TOKEN?.trim()),
     workspace: target?.slug,
-    workspaces: workspaces.map(w => ({ ...w, ...store.setting<Progress>(progressKey(w.id)) })),
+    workspaces: workspaces.map(w => ({ ...w, ...syncProgress(store, w.id) })),
     cloud: config ? status(config, target?.id) : null,
   };
 }
@@ -180,7 +191,7 @@ class WorkspaceUpload {
       // A device with private projects will always have unacknowledged
       // histories. Check for policy changes less often while otherwise idle.
       this.next = this.now() + (result.blocked && !result.selected ? 300_000 : 60_000);
-      if (result.uploaded || result.unchanged || result.blocked || previous.error || previous.uploading) {
+      if (result.uploaded || result.unchanged || result.blocked || previous.error || this.store.setting<Progress>(this.progress)?.uploading) {
         this.store.setting<Progress>(this.progress, {
           syncedAt: result.uploaded || result.unchanged ? this.now() : previous.syncedAt, blocked: result.blocked,
         });
@@ -226,7 +237,10 @@ export function syncCheckpoints(store: SessionGraphStore, space: string, id: str
       const stamp = fingerprint([id, revision, session.directory, indexed ? MODEL_KEY : null]);
       if (saved.get(session.id) === stamp) return false;
       if (mode === 'preview') return true;
-      if (!pending.size) store.setting(progress, { syncedAt: store.setting<Progress>(progress)?.syncedAt, uploading: true });
+      if (!pending.size) {
+        const owner = store.setting<{ owner: string }>(mode === 'manual' ? 'foregroundSync' : 'backgroundOwner')?.owner;
+        if (owner) store.setting(progress, { syncedAt: store.setting<Progress>(progress)?.syncedAt, uploading: owner });
+      }
       pending.set(session.id, stamp);
       return true;
     },
