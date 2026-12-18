@@ -363,13 +363,14 @@ export async function runCli(argv: string[], io: CLIOptions = {}): Promise<numbe
             deep: !!options.deep, progress,
             signal: io.signal ? AbortSignal.any([io.signal, controller.signal]) : controller.signal,
           });
+          if (options.repair) {
+            process.off('SIGINT', stop); process.off('SIGTERM', stop);
+            progress?.('Updating the sync worker…');
+            await reconcileWorker(library.store, manage, true);
+          }
         } finally {
           clearInterval(timer);
           process.off('SIGINT', stop); process.off('SIGTERM', stop);
-        }
-        if (options.repair) {
-          progress?.('Updating the sync worker…');
-          await reconcileWorker(library.store, manage, true);
         }
         const status = syncStatus(library.store);
         if (automatic(library.store) || status.worker.error) {

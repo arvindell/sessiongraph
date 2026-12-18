@@ -10,7 +10,12 @@ import { fingerprint, LibraryError } from './library-query';
 type Action = 'enable' | 'disable' | 'restart' | 'repair';
 export type ManageWorker = (path: string, action: Action) => Promise<void>;
 type Run = (file: string, args: string[]) => Promise<void>;
-const execute: Run = async (file, args) => { await promisify(execFile)(file, args, { timeout: 20_000, windowsHide: true }); };
+const launchThrottleSeconds = 30;
+const execute: Run = async (file, args) => {
+  // kickstart waits for the job's throttle interval after a recent launch.
+  const timeout = args[0] === 'kickstart' ? (launchThrottleSeconds + 15) * 1000 : 20_000;
+  await promisify(execFile)(file, args, { timeout, windowsHide: true });
+};
 const xml = (s: string) => s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
 const systemd = (s: string) => `"${s.replace(/["\\]/g, '\\$&').replaceAll('%', '%%')}"`;
 const ps = (s: string) => `'${s.replaceAll("'", "''")}'`;
@@ -74,7 +79,7 @@ Start-ScheduledTask -TaskName $name`}`;
 <key>ProgramArguments</key><array>${args.map(a => `<string>${xml(a)}</string>`).join('')}</array>
 <key>RunAtLoad</key><true/>
 <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
-<key>ThrottleInterval</key><integer>30</integer>
+<key>ThrottleInterval</key><integer>${launchThrottleSeconds}</integer>
 </dict></plist>
 ` : `# ${marker}
 [Unit]
@@ -99,13 +104,15 @@ WantedBy=default.target
         const domain = `gui/${process.getuid?.() ?? 0}`, target = `${domain}/${name}`;
         const launch = (...params: string[]) => run('/bin/launchctl', params);
         let loaded = await launch('print', target).then(() => true, () => false);
-        if (loaded && (remove || changed || action === 'repair')) {
+        // bootout is asynchronous: an immediate bootstrap of the same label
+        // can fail while the old worker is still shutting down.
+        if (loaded && (remove || changed)) {
           await launch('bootout', target);
           loaded = false;
         }
         if (remove) await rm(file);
         else if (!loaded) await launch('bootstrap', domain, file);
-        else if (restart) await launch('kickstart', '-k', target);
+        else if (restart || action === 'repair') await launch('kickstart', '-k', target);
       } else {
         const ctl = (...params: string[]) => run('systemctl', ['--user', ...params]);
         if (remove) {

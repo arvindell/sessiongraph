@@ -35,10 +35,11 @@ test('login worker uses a stable desktop launcher, isolated libraries and only i
   await manage(second, 'enable');
   assert.equal(loaded.size, 2);
   await manage(first, 'restart');
+  await manage(first, 'repair');
   await manage(second, 'disable');
   await manage(second, 'disable');
   assert.equal(loaded.size, 1);
-  assert.deepEqual(operations, ['bootstrap', 'bootstrap', 'kickstart', 'bootout']);
+  assert.deepEqual(operations, ['bootstrap', 'bootstrap', 'kickstart', 'kickstart', 'bootout']);
   await writeFile(file, 'user managed');
   await assert.rejects(manage(first, 'disable'), { code: 'SYNC_WORKER' });
   await assert.rejects(manage(first, 'repair'), { code: 'SYNC_WORKER' });
