@@ -83,16 +83,21 @@ export class BackgroundSync {
     const key = JSON.stringify([selected, store.setting('sourcePaths')]);
     const full = this.selection !== key || now >= this.fullAt;
     if (full || now >= this.streamAt) {
-      const markers = new Map<string, string>();
+      const markers = new Map<string, string>(), streaming = new Set<string>();
       for (const adapter of importer.adapters) {
         if (!adapter.changeMarker || !selected.includes(adapter.id)) continue;
+        streaming.add(adapter.id);
         try { markers.set(adapter.id, await adapter.changeMarker()); }
         catch { /* A transient stat failure is retried; the regular pass reports unavailable sources. */ }
         if (this.closed) return;
       }
-      const ids = full ? selected : selected.filter(id => markers.has(id) && markers.get(id) !== this.markers.get(id));
-      if (this.closed || importer.status.running || !store.autoImportEnabled()) return;
-      if (ids.length) {
+      // Keep linked streaming histories together, then start their upload
+      // before waiting for slower, periodic filesystem discovery.
+      const live = selected.filter(id => streaming.has(id) && (full || markers.has(id) && markers.get(id) !== this.markers.get(id)));
+      const periodic = full ? selected.filter(id => !streaming.has(id)) : [];
+      for (const ids of [live, periodic]) {
+        if (!ids.length) continue;
+        if (this.closed || importer.status.running || !store.autoImportEnabled()) return;
         if (!this.claim(this.options.now?.() ?? Date.now()) || activeLease(store, 'foregroundSync')) { this.cloud.stop(); return; }
         const status = importer.automatic(ids);
         if (!status.running) return;
@@ -105,18 +110,21 @@ export class BackgroundSync {
         }, 15_000);
         try { await importer.settled(); } finally { clearInterval(heartbeat); }
         if (this.closed) return;
-        const finished = this.options.now?.() ?? Date.now();
-        this.selection = key;
-        if (full) this.fullAt = finished + REFRESH_MS;
-        this.streamAt = finished + STREAM_MS;
-        // Remember pre-import stamps. A write during the snapshot must schedule
-        // another pass, even when it arrives before the import lock is released.
-        for (const id of ids) {
-          if (markers.has(id)) this.markers.set(id, markers.get(id)!);
-          else this.markers.delete(id);
+        if (ids === live) {
+          const finished = this.options.now?.() ?? Date.now();
+          this.streamAt = finished + STREAM_MS;
+          // Remember pre-import stamps. A write during the snapshot must schedule
+          // another pass, even when it arrives before the import lock is released.
+          for (const id of live) {
+            if (markers.has(id)) this.markers.set(id, markers.get(id)!);
+            else this.markers.delete(id);
+          }
+          if (periodic.length && this.claim(finished)) this.cloud.check();
         }
         this.options.progress?.(`Imported ${status.imported}; unchanged ${status.unchanged}; failed ${status.failed}.`);
       }
+      this.selection = key;
+      if (full) this.fullAt = (this.options.now?.() ?? Date.now()) + REFRESH_MS;
     }
     if (this.claim(this.options.now?.() ?? Date.now())) this.cloud.check();
     else this.cloud.stop();

@@ -139,6 +139,26 @@ function source(id = 'test'): SessionAdapter {
   };
 }
 
+test('streaming sources reach Cloud before slow periodic discovery finishes', async t => {
+  const { store, commits, watch, enable } = await fixture(t);
+  const slow = source(), live = source('t3-code');
+  live.changeMarker = async () => '1';
+  let entered!: () => void, release!: () => void;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  const discover = slow.discover;
+  slow.discover = async () => { entered(); await blocked; return discover(); };
+  store.setting('selected', ['test', 't3-code']);
+  await enable();
+  const pass = watch([slow, live]).run();
+  try {
+    await started;
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.deepEqual(commits, ['t3-code']);
+  } finally { release(); await pass; }
+  assert.deepEqual(commits, ['t3-code', 'test']);
+});
+
 test('a foreground sync taking priority during a marker check defers automatic import', async t => {
   const { store, watch, enable, commits } = await fixture(t);
   const live = source();
