@@ -139,6 +139,23 @@ function source(id = 'test'): SessionAdapter {
   };
 }
 
+test('closing during an unchanged marker check releases the scheduler for the next worker', async t => {
+  const { store, watch, enable } = await fixture(t);
+  const adapter = source();
+  let closing = false;
+  adapter.changeMarker = async () => {
+    if (closing) worker.close();
+    return 'stable';
+  };
+  store.setting('selected', ['test']);
+  await enable();
+  const { worker, run } = watch([adapter]);
+  await run();
+  closing = true;
+  await run(6000);
+  assert.equal(store.setting('backgroundOwner'), undefined);
+});
+
 test('one process refreshes, retries offline and paused uploads, and notices vectors built after import', async t => {
   const { store, transport, checks, commits, watch, enable, policy, root } = await fixture(t);
   const other = new SessionGraphStore(store.path);

@@ -88,6 +88,7 @@ export class BackgroundSync {
         if (!adapter.changeMarker || !selected.includes(adapter.id)) continue;
         try { markers.set(adapter.id, await adapter.changeMarker()); }
         catch { /* A transient stat failure is retried; the regular pass reports unavailable sources. */ }
+        if (this.closed) return;
       }
       const ids = full ? selected : selected.filter(id => markers.has(id) && markers.get(id) !== this.markers.get(id));
       if (this.closed || importer.status.running || !store.autoImportEnabled()) return;
