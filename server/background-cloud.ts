@@ -183,7 +183,9 @@ class WorkspaceUpload {
     if (now < this.next && this.revision === revision) return;
     this.revision = revision;
     const controller = this.controller = new AbortController();
-    const current = () => !controller.signal.aborted && this.store.db.isOpen && this.selection()?.key === selection.key;
+    const owner = this.store.setting<{ owner: string }>('backgroundOwner')?.owner;
+    const current = () => !controller.signal.aborted && this.store.db.isOpen &&
+      this.store.setting<{ owner: string }>('backgroundOwner')?.owner === owner && this.selection()?.key === selection.key;
     const previous = this.store.setting<Progress>(this.progress) ?? {};
     this.task = this.sync(selection, controller.signal, current).then(result => {
       if (!current()) return;

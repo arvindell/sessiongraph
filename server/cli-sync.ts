@@ -69,11 +69,13 @@ async function upload(store: SessionGraphStore, target: Connection, options: Syn
   const { slug, id, key } = target, saved = target.auto ?? target.manual;
   const dryRun = !!options['dry-run'], progress = progressKey(id);
   const generation = store.setting('cloudGeneration');
+  const owner = store.setting<{ owner: string }>('foregroundSync')?.owner;
   const selected = store.selected();
   const sources = (saved?.sources ?? selected).filter(s => selected.includes(s) && (!options.source || (options.source as string[]).includes(s)));
   const current = () => {
     const active = store.selected();
-    return generation === store.setting('cloudGeneration') && sources.every(s => active.includes(s));
+    return (dryRun || owner === store.setting<{ owner: string }>('foregroundSync')?.owner) &&
+      generation === store.setting('cloudGeneration') && sources.every(s => active.includes(s));
   };
   const semantic = !!(options.semantic || saved?.semantic && store.setting<{ enabled: boolean }>('semantic')?.enabled);
   const previous = syncProgress(store, id);

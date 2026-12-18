@@ -194,6 +194,19 @@ test('closing during an unchanged marker check releases the scheduler for the ne
   assert.equal(store.setting('backgroundOwner'), undefined);
 });
 
+test('a displaced scheduler cannot commit or acknowledge another worker’s upload', async t => {
+  const { store, watch, enable, commits, transport } = await fixture(t);
+  store.setting('selected', ['test']);
+  await enable();
+  transport.put = async () => {
+    store.setting('backgroundOwner', { owner: 'replacement', pid: process.pid, at: Date.now() });
+  };
+  await watch([source()]).run();
+  assert.deepEqual(commits, []);
+  assert.equal(store.db.prepare('SELECT count(*) n FROM cloud_checkpoints').get()!.n, 0);
+  assert.ok(!backgroundStatus(store).cloud?.uploading);
+});
+
 test('one process refreshes, retries offline and paused uploads, and notices vectors built after import', async t => {
   const { store, transport, checks, commits, watch, enable, policy, root } = await fixture(t);
   const other = new SessionGraphStore(store.path);
