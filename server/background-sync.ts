@@ -113,10 +113,10 @@ export class BackgroundSync {
         if (ids === live) {
           const finished = this.options.now?.() ?? Date.now();
           this.streamAt = finished + STREAM_MS;
-          // Remember pre-import stamps. A write during the snapshot must schedule
-          // another pass, even when it arrives before the import lock is released.
+          // Remember pre-import stamps. Writes during the snapshot must
+          // schedule another pass, as must a failed read of a stable WAL.
           for (const id of live) {
-            if (markers.has(id)) this.markers.set(id, markers.get(id)!);
+            if (markers.has(id) && !store.sourceInfo(id).error) this.markers.set(id, markers.get(id)!);
             else this.markers.delete(id);
           }
           if (periodic.length && this.claim(finished)) this.cloud.check();
