@@ -9,7 +9,7 @@ import { BackgroundCloud, backgroundStatus, configureCloud, syncCheckpoints } fr
 import { runCli } from '../server/cli';
 import { LibraryService } from '../server/library-service';
 import { codexAdapter } from '../server/adapters/codex';
-import { connections, identifyLegacy, progressKey, saveGrants, workspaceList } from '../server/cloud-workspaces';
+import { connections, credential, identifyLegacy, progressKey, saveGrants, workspaceList } from '../server/cloud-workspaces';
 import { fingerprint } from '../server/library-query';
 import { SessionGraphStore } from '../server/store';
 
@@ -338,4 +338,19 @@ test('guided setup uses the final choice about sharing prompt vectors, including
   assert.equal(connections(store)[0].manual?.semantic, false);
   assert.deepEqual(requests, [false]);
   assert.doesNotMatch(confirmation, /prompt vectors/);
+});
+
+test('logout stops the last automatic workspace even when its credential file disappeared', async t => {
+  const { open, cli, worker } = await fixture(t);
+  const store = open(), personal = grant('personal'), work = grant('work');
+  t.after(() => store.close());
+  saveGrants(store, undefined, [personal, work]);
+  store.setting('selected', ['codex']);
+  await configureCloud(store, ['codex'], false, undefined, async () => ({ mode: 'all', version: random(), ids: [] }), undefined, 'personal');
+  await rm(credential(store, connections(store)[0].key));
+  const result = await cli('logout', 'personal');
+  assert.equal(result.exit, 1);
+  assert.match(result.error.message, /Disconnected locally.*revoke/);
+  assert.deepEqual(worker, ['disable']);
+  assert.deepEqual(workspaceList(store).map(w => w.slug), ['work']);
 });

@@ -142,13 +142,17 @@ export async function logout(store: SessionGraphStore, slug?: string, signal?: A
   const target = workspace(store, slug);
   if (!target) invalid('No connected workspace. Run ssg login.');
   const generation = store.setting('cloudGeneration');
-  const token = readToken(store, target.key);
+  let token: string | undefined;
+  try { token = readToken(store, target.key); }
+  catch { /* Local disconnection still works if the credential disappeared. */ }
   changeConnections(store, generation, list => {
     list.splice(list.findIndex(w => w.id === target.id), 1);
     clearWorkspace(store, target.id);
   });
   rmSync(credential(store, target.key), { force: true });
+  const revoke = new LibraryError('CLOUD_SYNC', 'Disconnected locally. Check Settings → Access tokens to revoke Cloud access.');
+  if (!token) throw revoke;
   try { await cloudClient(token, signal).logout(); }
-  catch { throw new LibraryError('CLOUD_SYNC', 'Disconnected locally. Check Settings → Access tokens to revoke Cloud access.'); }
+  catch { throw revoke; }
   return { slug: target.slug };
 }
