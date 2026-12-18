@@ -280,3 +280,19 @@ test('the CLI and app ignore upload progress abandoned by a previous lease owner
   assert.equal(status.syncedAt, 123);
   assert.ok(!backgroundStatus(store).cloud?.uploading);
 });
+
+test('a source-filtered sync skips unrelated workspaces without marking them unhealthy', async t => {
+  const { open, cli } = await fixture(t);
+  const store = open(), personal = grant('personal'), work = grant('work');
+  t.after(() => store.close());
+  saveGrants(store, undefined, [personal, work]);
+  store.setting('selected', ['codex', 'cursor']);
+  const policy = async () => ({ mode: 'all' as const, version: random(), ids: [] });
+  await configureCloud(store, ['codex'], false, undefined, policy, undefined, 'personal');
+  await configureCloud(store, ['cursor'], false, undefined, policy, undefined, 'work');
+  const result = await cli('sync', '--source', 'codex');
+  assert.equal(result.exit, 0);
+  assert.deepEqual(result.data.workspaces.map((w: any) => w.slug), ['personal']);
+  assert.notEqual((await cli('sync', '--to', 'work', '--source', 'codex')).exit, 0);
+  assert.equal((await cli('status', '--to', 'work')).data.workspaces[0].error, undefined);
+});

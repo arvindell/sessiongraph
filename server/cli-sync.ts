@@ -80,8 +80,8 @@ async function upload(store: SessionGraphStore, target: Connection, options: Syn
   const semantic = !!(options.semantic || saved?.semantic && store.setting<{ enabled: boolean }>('semantic')?.enabled);
   const previous = syncProgress(store, id);
   const base = { slug, mode: token ? 'one-time' : mode(target) };
+  if (!sources.length) return { ...base, error: 'No approved sources selected. Run ssg sync --configure.' };
   try {
-    if (!sources.length) throw new LibraryError('SYNC_SOURCES', 'No approved sources selected. Run ssg sync --configure.');
     if (!token && JSON.stringify(workspace(store, slug)) !== JSON.stringify(target)) invalid('Workspace changed. Run ssg sync again.');
     const client = cloudClient(token ?? readToken(store, key), io.signal);
     io.progress?.(`${dryRun ? 'Previewing' : 'Syncing'} ${slug}…`);
@@ -143,11 +143,13 @@ export async function runSync(library: LibraryService, options: SyncOptions, io:
   if (setup && !ask && !options.yes) invalid('Run ssg sync --configure or specify a selection with --yes.');
   if (setup && (options.session || options.directory || options.tools || options.source))
     invalid('Configure the workspace before narrowing an individual sync.');
-  const targets = target ? [target] : options.local || options.configure ? [] : configured;
+  const requested = options.source as string[] | undefined;
+  const targets = target ? [target] : options.local || options.configure ? [] :
+    configured.filter(w => !requested || (w.auto ?? w.manual)!.sources.some(id => requested.includes(id)));
   if (options.semantic && !store.setting<{ enabled: boolean }>('semantic')?.enabled)
     invalid('Enable local semantic search first.');
   const local = dryRun || options.none ? undefined :
-    await foreground(store, () => refresh(library, options.source as string[] | undefined, io));
+    await foreground(store, () => refresh(library, requested, io));
   if (!targets.length) {
     const preview = dryRun ? await cloudSync(store, { dryRun: true, tools: false, sources: (options.source as string[]) ?? store.selected() }) : undefined;
     return { ...local, workspaces, dryRun, preview };
