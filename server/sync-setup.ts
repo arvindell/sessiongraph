@@ -113,17 +113,20 @@ export async function setupPlan(store: SessionGraphStore, target: Connection, re
     semantic = (await choose(ask!, 'Include saved prompt vectors and excerpts?', ['No', 'Yes']))[0] === 1;
   if (guided && !store.setting<{ enabled: boolean }>('semantic')?.enabled) semantic = false;
   if (!stop && semantic && !store.setting<{ enabled: boolean }>('semantic')?.enabled) invalid('Enable local semantic search first.');
+  // The final interactive answer governs both the preview and the first
+  // upload. Scripted --semantic without --auto still applies to one run.
+  const includeSemantic = semantic || !guided && !!options.semantic;
   if (guided && !stop) automatic = (await choose(ask!, 'How often?', ['Automatically in the background at login', 'Manually with ssg sync']))[0] === 0;
   const planned: ProjectPolicy = selection ? { version: policy.version, mode: selection.mode,
     ids: selection.mode === 'selected' ? selection.projects.map(p => p.id) : [] } : policy;
   const projects = planned.mode === 'all' ? 'all' : planned.ids.length;
   if (!options.yes) {
-    const preview = stop ? undefined : await cloudSync(store, { dryRun: true, selectedOnly: true, sources, semantic: semantic || !!options.semantic, tools: false },
+    const preview = stop ? undefined : await cloudSync(store, { dryRun: true, selectedOnly: true, sources, semantic: includeSemantic, tools: false },
       { ...remote, projects: async () => planned });
     const summary = preview ? [
       `${preview.selected - preview.pending} histories · ${preview.partial} partial · ${preview.pending} pending`,
       projects === 'all' ? 'All projects, including personal, future and unassigned sessions.' : `${projects} selected projects.`,
-      `Sources: ${sources.map(terminalCell).join(', ')}. Conversation text and metadata${semantic || options.semantic ? ', prompt vectors and excerpts' : ''}.`,
+      `Sources: ${sources.map(terminalCell).join(', ')}. Conversation text and metadata${includeSemantic ? ', prompt vectors and excerpts' : ''}.`,
       ...(selection?.mode === 'selected' ? [selection.projects.map(p => terminalCell(p.label)).join(', ')] : []),
       automatic ? 'Sync now and automatically in the background at login.' : 'Sync now and on future runs of ssg sync.',
     ] : ['Stop syncing this workspace.'];
@@ -131,5 +134,5 @@ export async function setupPlan(store: SessionGraphStore, target: Connection, re
     if (!/^y(es)?$/i.test((await ask!(`\n${summary.join('\n')}\nConfirm for ${target.slug}? [y/N] `)).trim())) return;
   }
   const config: Configuration | undefined = stop ? undefined : { id: target.key, sources, semantic, projects };
-  return { selection, policy, automatic, config };
+  return { selection, policy, automatic, config, includeSemantic };
 }

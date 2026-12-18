@@ -180,7 +180,8 @@ export async function runSync(library: LibraryService, options: SyncOptions, io:
       }
       if (!config) return { ...local, workspaces: [{ slug: target.slug, mode: 'off' }], serviceError };
     }
-    for (const entry of targets) workspaces.push(await upload(store, entry, options, io, token));
+    const transfer = plan ? { ...options, semantic: plan.includeSemantic } : options;
+    for (const entry of targets) workspaces.push(await upload(store, entry, transfer, io, token));
     return { ...local, dryRun, workspaces, serviceError };
   };
   return dryRun ? run() : foreground(store, run);

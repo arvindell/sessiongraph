@@ -306,3 +306,36 @@ test('a local preview with all sources removed excludes retained histories', asy
   assert.equal((await cli('sync', '--local', '--dry-run')).data.preview.selected, 0);
   assert.equal(store.allSessions().length, 1);
 });
+
+test('guided setup uses the final choice about sharing prompt vectors, including the first upload', async t => {
+  const { open, io } = await fixture(t);
+  const store = open(), work = grant('work');
+  t.after(() => store.close());
+  saveGrants(store, undefined, [work]);
+  store.setting('selected', ['codex']);
+  store.setting('semantic', { enabled: true });
+  const c = { session: blankSession('codex', 'one'), revision: '1', locator: {} };
+  store.upsert(c);
+  store.replace(c, [blankMessage('prompt', 10, 'user')], false);
+  const version = random(), requests: boolean[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    if (init.method === 'PUT') return new Response();
+    if (url.endsWith('/projects')) return Response.json({ version, mode: 'all', ids: [] });
+    if (url.endsWith('/check')) {
+      requests.push(JSON.parse(String(init.body)).semantic);
+      return Response.json({ projectVersion: version, revisions: [null], indexed: [null] });
+    }
+    if (url.endsWith('/start')) return Response.json({ ticket: 't', uploads: [{ url: 'https://test.s3.us-east-1.amazonaws.com/part', headers: {} }] });
+    return Response.json({ saved: true });
+  });
+  const answers = ['1', '1', '2', 'y']; // Keep projects, no vectors, manual, confirm.
+  let confirmation = '', output = '';
+  const exit = await runCli(['sync', '--to', 'work', '--semantic'], {
+    ...io, stdout(text) { output += text; }, stderr(text) { output += text; },
+    async ask(question) { confirmation = question; assert.ok(answers.length, question); return answers.shift()!; },
+  });
+  assert.equal(exit, 0, output + confirmation);
+  assert.equal(connections(store)[0].manual?.semantic, false);
+  assert.deepEqual(requests, [false]);
+  assert.doesNotMatch(confirmation, /prompt vectors/);
+});
