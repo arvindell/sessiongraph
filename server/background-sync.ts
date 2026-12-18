@@ -93,6 +93,7 @@ export class BackgroundSync {
       const ids = full ? selected : selected.filter(id => markers.has(id) && markers.get(id) !== this.markers.get(id));
       if (this.closed || importer.status.running || !store.autoImportEnabled()) return;
       if (ids.length) {
+        if (!this.claim(this.options.now?.() ?? Date.now()) || activeLease(store, 'foregroundSync')) { this.cloud.stop(); return; }
         const status = importer.automatic(ids);
         if (!status.running) return;
         // A first import can take longer than the lease. Keep the scheduler

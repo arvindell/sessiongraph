@@ -139,6 +139,24 @@ function source(id = 'test'): SessionAdapter {
   };
 }
 
+test('a foreground sync taking priority during a marker check defers automatic import', async t => {
+  const { store, watch, enable, commits } = await fixture(t);
+  const live = source();
+  live.changeMarker = async () => {
+    store.setting('foregroundSync', { owner: 'manual', pid: process.pid, at: Date.now() });
+    return '1';
+  };
+  store.setting('selected', ['test']);
+  await enable();
+  const { run } = watch([live]);
+  await run();
+  assert.equal(store.allSessions().length, 0);
+  store.setting('foregroundSync', null);
+  live.changeMarker = async () => '1';
+  await run();
+  assert.deepEqual(commits, ['test']);
+});
+
 test('closing during an unchanged marker check releases the scheduler for the next worker', async t => {
   const { store, watch, enable } = await fixture(t);
   const adapter = source();
