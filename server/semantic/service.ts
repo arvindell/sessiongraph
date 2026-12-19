@@ -287,11 +287,11 @@ export class SemanticService {
     return hits.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id)).slice(0, limit);
   }
   /** Sessions with similar prompts. Similarity is never ancestry; callers exclude recorded links. */
-  similar(id: string, exclude: ReadonlySet<string> = new Set(), limit = 8) {
+  similar(id: string, exclude: ReadonlySet<string> = new Set(), limit = 8, scope?: { has(id: string): boolean }) {
     if (!this.enabled) return [];
     const entries = this.entries(), target = entries.get(id);
     if (!target) return [];
-    return [...entries].flatMap(([other, entry]) => other === id || exclude.has(other) ? [] : [{ id: other, score: dot(target.vector, entry.vector) }])
+    return [...entries].flatMap(([other, entry]) => other === id || exclude.has(other) || scope && !scope.has(other) ? [] : [{ id: other, score: dot(target.vector, entry.vector) }])
       .filter((hit) => hit.score >= SIMILAR_MIN_SCORE).sort((a, b) => b.score - a.score || a.id.localeCompare(b.id)).slice(0, limit);
   }
   /** Strong pairs for the map's constellation overlay, computed after each indexing pass. */

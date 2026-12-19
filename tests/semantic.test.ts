@@ -8,6 +8,8 @@ import { makeGraph } from '@sessiongraph/core/layout';
 import { normalizePreferences } from '@sessiongraph/core/preferences';
 import { SessionGraphStore } from '../server/store';
 import { LibraryService } from '../server/library-service';
+import { codexAdapter } from '../server/adapters/codex';
+import { agentQueries } from '../server/agent-queries';
 import { blankMessage, blankSession } from '../server/adapters/common';
 import { SemanticService } from '../server/semantic/service';
 import { WorkerEngine, type SemanticEngine } from '../server/semantic/engine';
@@ -125,6 +127,23 @@ test('refreshes, purges and clearing invalidate vectors without touching history
   assert.equal(semantic.status().enabled, false);
   assert.equal(Number(store.db.prepare('SELECT COUNT(*) AS n FROM sessions').get()!.n), 1, 'imported history is kept');
   assert.ok(!(await readdir(dir)).includes('models'));
+});
+
+test('agent similarity filters eligible matches without filtering out the reference', async t => {
+  const store = new SessionGraphStore(':memory:');
+  const text = ['Charge the saved card and send an invoice'];
+  const ref = save(store, 'ref', 'Billing', text);
+  save(store, 'outside', 'Billing', text, { source: 'cursor', id: 'cursor:outside', directory: '/other' });
+  const inside = save(store, 'inside', 'Billing', text);
+  const service = new LibraryService(store, [codexAdapter], { service: await indexed(store) });
+  t.after(() => service.close());
+  const search = agentQueries.find(q => q.name === 'search_sessions')!;
+  for (const filters of [{ source: 'codex' }, { directory: '/work' }]) {
+    const result: any = await search.call(service, { like: ref, ...filters });
+    assert.deepEqual(result.hits.map((h: any) => h.session.id), [inside]);
+  }
+  const outside: any = await search.call(service, { like: ref, directory: '/other' });
+  assert.deepEqual(outside.hits.map((h: any) => h.session.id), ['cursor:outside']);
 });
 
 test('similar sessions exclude recorded relationships, and topics group roots with labels', async (t) => {

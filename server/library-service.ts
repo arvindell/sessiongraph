@@ -287,15 +287,15 @@ export class LibraryService {
   }
   warm() { this.semantic.warm(); }
   /** Sessions whose saved prompts are similar in meaning. Recorded relationships are listed separately. */
-  similarSessions(id: string, options: PageOptions = {}) {
+  similarSessions(id: string, options: PageOptions = {}, filters: SessionFilters = {}) {
     return this.snapshot(() => {
-      const session = this.getSession(id), { sessions, byID } = this.sessions({});
+      const session = this.getSession(id), { sessions, byID } = this.sessions(filters);
       const related = new Set([session.parentID, session.forkID, ...(session.linkedSessionIDs || []), ...sessions.filter(s => s.parentID === id || s.forkID === id).map(s => s.id)].filter((value): value is string => Boolean(value)));
-      const items = this.semantic.similar(id, related, 50).flatMap(hit => {
+      const items = this.semantic.similar(id, related, 50, byID).flatMap(hit => {
         const s = byID.get(hit.id);
         return s ? [{ id: s.id, score: Math.round(hit.score * 1000) / 1000, title: s.title, source: s.source, directory: s.directory, lastActivity: utc(sessionEnd(s)) }] : [];
       });
-      return { sessionID: id, available: this.semantic.enabled, ...page(items, fingerprint(['similar', id, items]), options),
+      return { sessionID: id, available: this.semantic.enabled, ...page(items, () => fingerprint(['similar', id, filters, items]), options),
         note: this.semantic.enabled ? 'Similarity of saved prompts. Not a recorded parent, child, fork, or provider link.' : 'Semantic search is off. Enable it in SessionGraph Settings → Search.' };
     });
   }
@@ -304,9 +304,9 @@ export class LibraryService {
     const limit = options.limit ?? 10, text = query?.trim();
     if (options.like !== undefined) {
       if (text) invalid('Use query or like, not both.');
-      const similar = this.similarSessions(options.like, { ...options, limit });
+      const similar = this.similarSessions(options.like, { ...options, limit }, filters);
       return this.snapshot(() => {
-        const { byID, names } = this.sessions({});
+        const { byID, names } = this.sessions(filters);
         return { like: options.like, available: similar.available, total: similar.total, nextCursor: similar.nextCursor, note: similar.note,
           hits: similar.items.flatMap(hit => {
             const session = byID.get(hit.id);
