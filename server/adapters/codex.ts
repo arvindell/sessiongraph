@@ -13,7 +13,7 @@ import { recordedAttachments } from './attachments';
 const root = () => sourcePath('codex') || sourceEnv().CODEX_HOME || join(sourceHome(), '.codex');
 // The native session ID survives moves. The cache key must not survive
 // switching homes or replacing a rollout with a same-size, same-mtime copy.
-const revision = (path: string, s: Stats) => digest([12, path, s.dev, s.ino, s.ctimeMs, s.mtimeMs, s.size]);
+const revision = (path: string, s: Stats) => digest([13, path, s.dev, s.ino, s.ctimeMs, s.mtimeMs, s.size]);
 function changedPaths(value: unknown): string[] {
   if (!value || typeof value !== 'object') return [];
   const changes = Array.isArray(value) ? value : Object.entries(value).map(([path, change]) => ({ ...(change && typeof change === 'object' ? change : {}), path }));
@@ -91,7 +91,8 @@ export function codexRecord(raw: any, offset: number, candidate: Candidate) {
   }
   const role = p.role === 'user' ? 'user' : p.role === 'assistant' ? 'assistant' : p.type === 'message' ? 'system' : 'tool';
   // Reused call_id across request/response isn't a unique message ID.
-  const msg = blankMessage(`item:${raw.ordinal ?? offset}`, Date.parse(raw.timestamp) || 0, role);
+  const id = p.type === 'message' && typeof p.id === 'string' && p.id ? `message:${p.id}` : `item:${raw.ordinal ?? offset}`;
+  const msg = blankMessage(id, Date.parse(raw.timestamp) || 0, role);
   msg.metadata = messageMetadata(p);
   msg.turnID = candidate.locator.turnID || undefined;
   msg.attachments = recordedAttachments(p.content);

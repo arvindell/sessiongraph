@@ -73,6 +73,15 @@ test('unchanged discovery keeps the latest model beyond the preview window', asy
   assert.equal(store.getSession('codex:one')?.model, 'latest');
 });
 
+test('Codex deduplicates native replays across pages but preserves identical independent prompts', async t => {
+  const { dir, library, store, rollout } = await fixture(t);
+  const row = prompt('again', 'native');
+  await rollout(dir, row, ...Array.from({ length: 201 }, () => prompt('again')), row, prompt('again', 'different'));
+  await library.setupSources(['codex'], { path: dir });
+  await library.importSessions();
+  assert.equal(store.getSession('codex:one')?.activity?.userMessages, 203);
+});
+
 test('a worker inherits the approved history location without inheriting shell credentials', async t => {
   const { dir, library, open, rollout } = await fixture(t);
   const before = process.env.CODEX_HOME;
