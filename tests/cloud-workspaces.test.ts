@@ -517,6 +517,19 @@ test('a source-filtered sync skips unrelated workspaces without marking them unh
   assert.equal((await cli('status', '--to', 'work')).data.workspaces[0].error, undefined);
 });
 
+test('previews reject unknown and unselected sources just like a real refresh', async t => {
+  const { open, cli } = await fixture(t);
+  const store = open();
+  t.after(() => store.close());
+  store.setting('selected', []);
+  for (const id of ['codez', 'codex']) {
+    const preview = await cli('sync', '--source', id, '--dry-run');
+    const sync = await cli('sync', '--source', id);
+    assert.equal(preview.exit, 2);
+    assert.deepEqual(preview.error, sync.error);
+  }
+});
+
 test('a local preview with all sources removed excludes retained histories', async t => {
   const { open, cli } = await fixture(t);
   const store = open();

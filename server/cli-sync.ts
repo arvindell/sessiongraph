@@ -108,6 +108,8 @@ export async function runSync(library: LibraryService, options: SyncOptions, io:
   const generation = store.setting('cloudGeneration');
   const list = connections(store), configured = list.filter(w => w.manual || w.auto);
   const dryRun = !!options['dry-run'], workspaces: Result[] = [];
+  const requested = options.source as string[] | undefined;
+  if (dryRun) library.importSources(requested);
   let slug = options.to as string | undefined;
   let token: string | undefined;
   let target: Connection | undefined;
@@ -153,7 +155,6 @@ export async function runSync(library: LibraryService, options: SyncOptions, io:
   if (setup && !ask && !options.yes) invalid('Run ssg sync --configure or specify a selection with --yes.');
   if (setup && (options.session || options.directory || options.tools || options.source))
     invalid('Configure the workspace before narrowing an individual sync.');
-  const requested = options.source as string[] | undefined;
   const targets = target ? [target] : options.local || options.configure ? [] :
     configured.filter(w => !requested || (w.auto ?? w.manual)!.sources.some(id => requested.includes(id)));
   if (options.semantic && !store.setting<{ enabled: boolean }>('semantic')?.enabled)

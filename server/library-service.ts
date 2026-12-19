@@ -180,11 +180,15 @@ export class LibraryService {
         warnings: [...result.handoffs.warnings, ...cleanup.warnings] };
     } finally { this.store.releaseImport(); }
   }
-  async importSessions(ids?: string[]) {
+  importSources(ids?: string[]) {
     const selected = this.store.selected(), sources = ids?.length ? ids : selected;
     this.validateSources(sources);
-    if (!sources.length) invalid('No import sources configured. Run sessiongraph sources setup <source...> first.');
     if (sources.some(id => !selected.includes(id))) invalid('Set up each source before syncing it: sessiongraph sources setup <source...>.');
+    return sources;
+  }
+  async importSessions(ids?: string[]) {
+    const sources = this.importSources(ids);
+    if (!sources.length) invalid('No import sources configured. Run sessiongraph sources setup <source...> first.');
     this.importer.sync(sources);
     await this.importer.settled();
     return { ...this.importer.status, sources, selected: this.store.selected() };
