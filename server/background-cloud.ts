@@ -216,7 +216,7 @@ class WorkspaceUpload {
     const { store } = this;
     const token = readToken(store, id);
     const checkpoints = syncCheckpoints(store, this.space, id, semantic, current);
-    return cloudSync(store, { dryRun: false, tools: false, sources, semantic, signal, checkpoints }, this.transport ?? cloudClient(token, signal));
+    return cloudSync(store, { dryRun: false, tools: false, sources, semantic, signal, checkpoints }, this.transport ?? cloudClient(token, signal, current));
   }
 }
 

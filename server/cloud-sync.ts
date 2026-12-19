@@ -15,7 +15,7 @@ import type { Workspace } from './cloud-workspaces';
 
 interface Selection {
   directory?: string; session?: string; sources?: string[]; dryRun: boolean; tools: boolean; semantic?: boolean;
-  signal?: AbortSignal; progress?: (message: string) => void;
+  signal?: AbortSignal; progress?: (message: string) => void; current?: () => boolean;
   selectedOnly?: boolean; warning?: (message: string) => void;
   checkpoints?: {
     foreground?: boolean;
@@ -136,10 +136,11 @@ function semanticChunks(store: SessionGraphStore, session: Session) {
   });
 }
 
-export function cloudClient(token: string, signal?: AbortSignal) {
+export function cloudClient(token: string, signal?: AbortSignal, current?: () => boolean) {
   const timeout = () => AbortSignal.any([AbortSignal.timeout(90000), ...(signal ? [signal] : [])]);
   async function post<T>(route: string, data: unknown): Promise<T> {
     for (let attempt = 0; ; attempt++) {
+      if (current && !current()) throw cloudError('Sync settings changed. Run ssg sync again.');
       const response = await fetch(`${cloudOrigin}/api/v1/sync/${route}`, {
         method: 'POST', redirect: 'error', signal: timeout(), body: JSON.stringify(data),
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
@@ -177,7 +178,8 @@ export async function cloudSync(store: SessionGraphStore, options: Selection, tr
   const background = checkpoints && !checkpoints.foreground;
   const guard = () => {
     options.signal?.throwIfAborted();
-    if (checkpoints && !checkpoints.current()) throw cloudError('Sync settings changed. Run ssg sync again.');
+    const current = options.current ?? checkpoints?.current;
+    if (current && !current()) throw cloudError('Sync settings changed. Run ssg sync again.');
   };
   guard();
   if (background && !options.sources?.length) invalid('Choose sources for automatic Cloud sync.');

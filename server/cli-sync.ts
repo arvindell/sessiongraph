@@ -83,12 +83,12 @@ async function upload(store: SessionGraphStore, target: Connection, options: Syn
   if (!sources.length) return { ...base, error: 'No approved sources selected. Run ssg sync --configure.' };
   try {
     if (!token && JSON.stringify(workspace(store, slug)) !== JSON.stringify(target)) invalid('Workspace changed. Run ssg sync again.');
-    const client = cloudClient(token ?? readToken(store, key), io.signal);
+    const client = cloudClient(token ?? readToken(store, key), io.signal, current);
     io.progress?.(`${dryRun ? 'Previewing' : 'Syncing'} ${slug}…`);
     const result = await cloudSync(store, {
       dryRun, sources, selectedOnly: true, tools: !!options.tools, semantic,
       directory: options.directory ? localPath(String(options.directory)) : undefined, session: options.session as string | undefined,
-      progress: io.progress, signal: io.signal,
+      progress: io.progress, signal: io.signal, current,
       checkpoints: token ? undefined : syncCheckpoints(store, id, key, semantic, current, dryRun ? 'preview' : 'manual'),
     }, client);
     if (!token && !dryRun && current()) store.setting(progress, { syncedAt: Date.now(), blocked: result.blocked });

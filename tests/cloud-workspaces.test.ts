@@ -45,6 +45,33 @@ async function fixture(t: TestContext) {
   return { dir, cli, open, io, worker };
 }
 
+function history(store: SessionGraphStore, name = 'one', directory = '', source = 'codex') {
+  const c = { session: blankSession(source, name, directory), revision: '1', locator: {} };
+  store.upsert(c);
+  store.replace(c, [blankMessage('prompt', 10, 'user')], false);
+  return store.getSession(c.session.id)!;
+}
+
+test('one-time uploads recheck source approval after receiving remote checkpoints', async t => {
+  const { open, cli } = await fixture(t);
+  const store = open(), work = grant('work'), version = random();
+  t.after(() => store.close());
+  process.env.SESSIONGRAPH_CLOUD_TOKEN = work.token;
+  store.setting('selected', ['codex']);
+  history(store);
+  const calls: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (url.endsWith('/workspace')) return Response.json(work);
+    if (url.endsWith('/projects')) return Response.json({ version, mode: 'all', ids: [] });
+    calls.push(url.split('/').at(-1)!);
+    store.setting('selected', []);
+    return Response.json({ projectVersion: version, revisions: [null] });
+  });
+  const result = await cli('sync', '--to', 'work', '--yes');
+  assert.match(result.data.workspaces[0].error, /settings changed/);
+  assert.deepEqual(calls, ['check']);
+});
+
 test('browser login verifies callback state and exchanges a verifier only with Cloud; a second login reuses the device', async t => {
   const { dir, cli } = await fixture(t);
   const personal = grant('personal'), work = grant('work');
