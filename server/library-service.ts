@@ -111,9 +111,10 @@ export class LibraryService {
     } finally { this.store.releaseImport(); }
     return { selected: this.store.selected(), paths: this.store.setting('sourcePaths') || {}, autoImport: this.store.autoImportEnabled(), historyRetained: true };
   }
-  configureClient(ids: string[], autoImport: boolean) {
+  configureClient(ids: string[], autoImport: boolean, assertConnected?: () => void) {
     this.validateSources(ids);
     return this.configure(() => {
+      assertConnected?.();
       this.store.setting('selected', ids);
       this.store.setting('autoImport', autoImport);
     });

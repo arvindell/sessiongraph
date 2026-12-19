@@ -14,6 +14,7 @@ import { fingerprint } from '../server/library-query';
 import { SessionGraphStore } from '../server/store';
 import { semanticVersion } from '../server/semantic/text';
 import { MODEL_KEY } from '../server/semantic/model';
+import { cloudConnect } from '../server/cloud-sync';
 
 const random = () => randomBytes(32).toString('base64url');
 const hash = (s: string) => createHash('sha256').update(s).digest('hex');
@@ -98,6 +99,21 @@ test('rejected setup restores prior restrictions using the version of its own wr
   assert.deepEqual(policy.ids, [id]);
   assert.equal(policy.mode, 'selected');
   assert.equal(connections(store)[0].manual, undefined);
+});
+
+test('logout invalidates remote settings in flight', async t => {
+  const { io, cli } = await fixture(t);
+  const service = io.openLibrary(), { store } = service;
+  t.after(() => service.close());
+  saveGrants(store, undefined, [grant('work')]);
+  store.setting('selected', ['codex']);
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ revoked: true }));
+  await assert.rejects(cloudConnect(service, { once: true }, async () => {
+    assert.equal((await cli('logout', 'work')).exit, 0);
+    return { settings: { selected: [], autoImport: true, access: 'conversation' } };
+  }), /connection changed/);
+  assert.deepEqual(store.selected(), ['codex']);
+  assert.equal(store.autoImportEnabled(), false);
 });
 
 test('one-time uploads recheck source approval after receiving remote checkpoints', async t => {

@@ -335,18 +335,24 @@ export async function cloudConnect(library: LibraryService, options: { once: boo
   report = cloudClient(process.env.SESSIONGRAPH_CLOUD_TOKEN || '', options.signal).report) {
   const { store } = library;
   const supported = library.importer.adapters.map(a => a.id);
+  const generation = store.setting<string>('cloudGeneration');
+  const assertConnected = () => {
+    options.signal?.throwIfAborted();
+    if (store.setting('cloudGeneration') !== generation) throw cloudError('Cloud connection changed. Reconnect to apply settings.');
+  };
   const state = () => ({ supported, selected: store.selected(), autoImport: store.autoImportEnabled() });
   let connected = false;
   do {
-    options.signal?.throwIfAborted();
+    assertConnected();
     const sent = state();
     const { settings } = await report(sent);
+    assertConnected();
     if (typeof settings?.autoImport !== 'boolean' || !Array.isArray(settings.selected) ||
       settings.selected.some(id => !supported.includes(id)) || new Set(settings.selected).size !== settings.selected.length)
       throw cloudError('Unsupported remote source settings.');
     if (settings.autoImport !== sent.autoImport || JSON.stringify(settings.selected) !== JSON.stringify(sent.selected)) {
       try {
-        library.configureClient(settings.selected, settings.autoImport);
+        library.configureClient(settings.selected, settings.autoImport, assertConnected);
         await report(state());
         options.progress?.('Applied source settings.');
       } catch (error) {
