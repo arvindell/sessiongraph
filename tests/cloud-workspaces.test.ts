@@ -15,7 +15,8 @@ import { fingerprint } from '../server/library-query';
 import { SessionGraphStore } from '../server/store';
 import { semanticVersion } from '../server/semantic/text';
 import { MODEL_KEY } from '../server/semantic/model';
-import { cloudConnect } from '../server/cloud-sync';
+import { cloudClient, cloudConnect } from '../server/cloud-sync';
+import { setupPlan } from '../server/sync-setup';
 
 const random = () => randomBytes(32).toString('base64url');
 const hash = (s: string) => createHash('sha256').update(s).digest('hex');
@@ -215,6 +216,28 @@ test('doctor identifies an unsupported selection and it can be deselected withou
   assert.equal((await cli('sources', 'remove', 'retired-adapter')).exit, 0);
   assert.equal((await cli('doctor')).exit, 0);
   assert.ok(store.getSession('retired-adapter:old'));
+});
+
+test('the custom project picker counts only histories from the chosen sources', async t => {
+  const { open, dir } = await fixture(t);
+  const store = open(), work = grant('work');
+  t.after(() => store.close());
+  store.setting('selected', ['codex', 'cursor']);
+  history(store, 'a', join(dir, 'apple'));
+  history(store, 'b', join(dir, 'berry'), 'cursor');
+  history(store, 'c', join(dir, 'apple'), 'cursor');
+  const answers = ['4', '1', '2', '1', '2', 'y'], questions: string[] = [];
+  const plan = await setupPlan(store, { ...work, key: 'k' }, {
+    ...cloudClient(work.token), async projects() { return { version: random(), mode: 'all', ids: [] }; },
+  }, { configure: true }, async q => {
+    questions.push(q);
+    assert.ok(answers.length);
+    return answers.shift()!;
+  });
+  assert.match(questions[3], /apple · 1 history/);
+  assert.doesNotMatch(questions[3], /berry/);
+  assert.deepEqual(plan?.config?.sources, ['codex']);
+  assert.equal(plan?.config?.projects, 1);
 });
 
 test('one-time uploads recheck source approval after receiving remote checkpoints', async t => {

@@ -35,10 +35,12 @@ export function projectKey(session: Session) {
   if (basename(directory)) return fingerprint(['directory', directory]);
 }
 
-export async function projectInventory(store: SessionGraphStore) {
+export async function projectInventory(store: SessionGraphStore, sources?: readonly string[]) {
   const found = new Map<string, Project & { directories: Set<string>; sessions: number }>();
   let unassigned = 0;
-  for (const s of await annotateGitCheckouts(store.allSessions(), { fresh: true })) {
+  // Match the upload's native source, even for histories folded in the UI.
+  const sessions = store.allSessions().filter(s => !sources || sources.includes(s.source ?? 'opencode'));
+  for (const s of await annotateGitCheckouts(sessions, { fresh: true })) {
     const id = projectKey(s);
     if (!id) { unassigned++; continue; }
     const label = (s.checkout?.repositoryLabel || basename(resolve(s.directory)))

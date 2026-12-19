@@ -98,10 +98,10 @@ export async function setupPlan(store: SessionGraphStore, target: Connection, re
   } else if (options.all) selection = { mode: 'all', confirmed: true };
   else if (options.none) selection = { mode: 'selected', projects: [] };
   if (options.include || pickProjects) {
-    const inventory = await projectInventory(store);
+    const inventory = await projectInventory(store, sources);
     const projects = options.include ? selectProjects(inventory, options.include as string[]) :
       (await choose(ask!, 'Choose the complete list of projects to share', inventory.projects.map(p =>
-        `${p.label} · ${p.sessions} histories · ${p.directories.join(', ')}${policy.ids.includes(p.id) ? ' (selected)' : ''}`), true))
+        `${p.label} · ${p.sessions} ${p.sessions === 1 ? 'history' : 'histories'} · ${p.directories.join(', ')}${policy.ids.includes(p.id) ? ' (selected)' : ''}`), true))
         .map(i => ({ id: inventory.projects[i].id, label: inventory.projects[i].label }));
     selection = { mode: 'selected', projects };
   }
