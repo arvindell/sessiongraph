@@ -139,10 +139,10 @@ export class LibraryService {
     });
   }
   removeSources(ids: string[], all = false) {
-    this.validateSources(ids);
+    this.validateSources(ids.filter(id => !this.store.selected().includes(id)));
     if (all === !!ids.length) invalid('Choose source IDs or --all.');
     return this.configure(() => {
-      const removed = all ? this.importer.adapters.map(a => a.id) : ids;
+      const removed = all ? [...this.store.selected(), ...this.importer.adapters.map(a => a.id)] : ids;
       pinSourceRoots(this.store, [], removed);
       this.store.setting('selected', this.store.selected().filter(id => !removed.includes(id)));
       const paths = this.store.setting<Record<string, string>>('sourcePaths') || {};
@@ -441,10 +441,14 @@ export class LibraryService {
     checks.push({ name: 'database', ok, message: ok ? options.deep ? 'Full database checked' : 'Library settings checked' : integrity.join('; ') });
     if (selected.length) options.progress?.('Checking selected sources…');
     const sources = await this.discoverSources(selected);
+    const unsupported = selected.filter(id => !sources.sources.some(s => s.id === id));
+    for (const name of unsupported) checks.push({ name, ok: false, message: 'Unsupported saved source.' });
     for (const source of sources.sources.filter(s => s.selected)) checks.push({ name: source.id, ok: source.available && !source.error, message: source.error || (source.available ? 'Available' : 'History unavailable. Check the source path and permissions.') });
     const lock = this.store.db.prepare('SELECT pid,heartbeat FROM import_lock WHERE id=1').get();
     return { ok: checks.every(c => c.ok), database: this.store.path, node: process.versions.node, configured: sources.configured, selected, autoImport: sources.autoImport,
       importLock: lock ? { pid: Number(lock.pid), heartbeat: Number(lock.heartbeat) } : null, checks,
-      next: !selected.length ? 'Run ssg sources setup <source...>, then ssg sync --local.' : checks.some(c => c.name !== 'database' && !c.ok) ? 'Run ssg sync --local to retry.' : '' };
+      next: !selected.length ? 'Run ssg sources setup <source...>, then ssg sync --local.'
+        : unsupported.length ? 'Use ssg sources remove <source> to deselect unsupported sources.'
+        : checks.some(c => c.name !== 'database' && !c.ok) ? 'Run ssg sync --local to retry.' : '' };
   }
 }

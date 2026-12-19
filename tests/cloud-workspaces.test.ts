@@ -203,6 +203,20 @@ test('Local only withdraws saved approvals for future plain syncs and the login 
   assert.equal(fetch.mock.callCount(), 0);
 });
 
+test('doctor identifies an unsupported selection and it can be deselected without purging', async t => {
+  const { open, cli } = await fixture(t);
+  const store = open();
+  t.after(() => store.close());
+  store.setting('selected', ['codex', 'retired-adapter']);
+  history(store, 'old', '', 'retired-adapter');
+  const report = await cli('doctor');
+  assert.equal(report.exit, 1);
+  assert.ok(report.data.checks.some((c: any) => c.name === 'retired-adapter' && !c.ok));
+  assert.equal((await cli('sources', 'remove', 'retired-adapter')).exit, 0);
+  assert.equal((await cli('doctor')).exit, 0);
+  assert.ok(store.getSession('retired-adapter:old'));
+});
+
 test('one-time uploads recheck source approval after receiving remote checkpoints', async t => {
   const { open, cli } = await fixture(t);
   const store = open(), work = grant('work'), version = random();
