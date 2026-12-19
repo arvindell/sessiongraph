@@ -54,6 +54,23 @@ function seed(store: SessionGraphStore, name: string) {
   return candidate.session.id;
 }
 
+test('interleaved message rows cannot crowd a session’s matching passages out of search', t => {
+  const store = new SessionGraphStore(':memory:');
+  t.after(() => store.close());
+  const message = (id: number, text = 'riverwood') => ({ ...blankMessage(String(id), id, 'user'),
+    fragments: [{ kind: 'You' as const, text, time: id }] });
+  const save = (name: string, messages: ReturnType<typeof message>[]) => {
+    const c = { session: blankSession('codex', name), revision: String(messages.length), locator: {} };
+    store.upsert(c); store.replace(c, messages, false);
+  };
+  save('target', [message(1)]);
+  save('other', Array.from({ length: 201 }, (_, i) => message(i)));
+  save('target', [message(1), message(2, 'unrelated')]);
+  const result = new LibraryService(store, []).readSession('codex:target', { query: 'riverwood' });
+  assert.ok('passages' in result);
+  assert.deepEqual(result.passages.map(p => p.text), ['riverwood']);
+});
+
 test('long-lived search reads the shared index, so a second connection\'s imports are searchable at once', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'ssg-index-'));
   const path = join(dir, 'test.sqlite'), reader = new SessionGraphStore(path), writer = new SessionGraphStore(path);

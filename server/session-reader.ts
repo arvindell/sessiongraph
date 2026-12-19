@@ -187,29 +187,33 @@ function inOrder(db: DatabaseSync, session: Session, state: Revision, view: Read
 export function findPassages(db: DatabaseSync, session: Session, query: string, view: ReadView, limit: number): Passage[] {
   const plan = parseQuery(query), terms = [...new Set([...plan.terms, ...plan.phrases.flatMap(words)])];
   if (!terms.length) return [];
-  const range = statement(db, 'SELECT min(rowid) AS lo, max(rowid) AS hi FROM messages WHERE session_id=?').get(session.id);
-  if (!range || range.lo === null) return [];
   // Weight each word by its rarity within this session: words on most of its messages (the
   // session's topic) say little about where a detail was discussed. Ties prefer later messages.
-  const count = Number(statement(db, 'SELECT count(*) AS n FROM messages WHERE session_id=?').get(session.id)!.n);
+  const range = statement(db, `SELECT count(*) AS n, min(rowid) AS lo, max(rowid) AS hi
+    FROM messages WHERE session_id=?`).get(session.id)!;
+  const count = Number(range.n);
+  if (!count) return [];
   const quoted = new Set(plan.phrases.flatMap(words));
   const expressions = [...plan.phrases.map(value => `"${value}"`), ...[...new Set(plan.terms)].filter(value => !quoted.has(value)).map(value => `"${value}"${value.length > 1 ? '*' : ''}`)];
   const scores = new Map<number, number>();
   for (const expression of expressions) {
-    const rows = statement(db, 'SELECT rowid FROM search_sessions WHERE search_sessions MATCH ? AND rowid BETWEEN ? AND ?')
-      .all(`${VIEWS[view].columns}(${expression})`, range.lo, range.hi).map(row => Number(row.rowid));
+    // Incremental imports preserve unchanged rowids, so a session's rowid
+    // range can span unrelated histories. Scope before weighting and ranking.
+    const rows = statement(db, `SELECT m.ordinal FROM search_sessions JOIN messages m ON m.rowid=search_sessions.rowid
+      WHERE search_sessions MATCH ? AND search_sessions.rowid BETWEEN ? AND ? AND m.session_id=?`)
+      .all(`${VIEWS[view].columns}(${expression})`, range.lo, range.hi, session.id).map(row => Number(row.ordinal));
     const weight = Math.log(1 + count / Math.max(1, rows.length));
-    for (const rowid of rows) scores.set(rowid, (scores.get(rowid) ?? 0) + weight);
+    for (const ordinal of rows) scores.set(ordinal, (scores.get(ordinal) ?? 0) + weight);
   }
-  const ranked = [...scores].sort((a, b) => b[1] - a[1] || b[0] - a[0]).slice(0, MAX_PASSAGE_MESSAGES).map(([rowid]) => rowid);
+  const ranked = [...scores].sort((a, b) => b[1] - a[1] || b[0] - a[0]).slice(0, MAX_PASSAGE_MESSAGES).map(([ordinal]) => ordinal);
   // Read just the ranked messages needed. A compaction summary may match in FTS
   // but have no saved event in this view, so continue until the page is full.
   const passages: Passage[] = [];
   const events = statement(db, `SELECT t.data FROM messages m JOIN timeline_items t ON t.session_id=m.session_id AND t.message_id=m.id
-    WHERE m.rowid=? AND m.session_id=? AND (${VIEWS[view].events}) ORDER BY t.ordinal`);
-  for (const rowid of ranked) {
+    WHERE m.ordinal=? AND m.session_id=? AND (${VIEWS[view].events}) ORDER BY t.ordinal`);
+  for (const ordinal of ranked) {
     let best: TimelineItem | undefined, bestCount = -1;
-    for (const row of events.iterate(rowid, session.id)) {
+    for (const row of events.iterate(ordinal, session.id)) {
       const value = item(row)!;
       const text = normalize(bodyOf(value)), count = terms.reduce((n, term) => n + Number(text.includes(term)), 0);
       if (count > bestCount) { best = value; bestCount = count; }
