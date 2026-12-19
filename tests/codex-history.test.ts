@@ -62,6 +62,17 @@ test('a truncated reimport retains the saved tail and retries when the rollout i
   assert.equal(store.getSession('codex:one')?.coverage?.history, 'complete');
 });
 
+test('unchanged discovery keeps the latest model beyond the preview window', async t => {
+  const { dir, library, store, rollout } = await fixture(t);
+  const turn = (model: string) => ({ type: 'turn_context', payload: { model } });
+  await rollout(dir, turn('early'), ...Array.from({ length: 100 }, (_, i) => prompt(String(i))), turn('latest'));
+  await library.setupSources(['codex'], { path: dir });
+  await library.importSessions();
+  assert.equal(store.getSession('codex:one')?.model, 'latest');
+  assert.equal((await library.importSessions()).unchanged, 1);
+  assert.equal(store.getSession('codex:one')?.model, 'latest');
+});
+
 test('a worker inherits the approved history location without inheriting shell credentials', async t => {
   const { dir, library, open, rollout } = await fixture(t);
   const before = process.env.CODEX_HOME;

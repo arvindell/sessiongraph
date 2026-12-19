@@ -146,6 +146,9 @@ export const codexAdapter: SessionAdapter = {
         }
       }
       if (session.title === 'Untitled session') session.title = 'Codex session';
+      // A prefix cannot establish the final turn's model. Let a full read
+      // supply it, or retain the last complete read on unchanged discovery.
+      if (first.cursor !== undefined) session.model = 'Unknown model';
       const old = found.get(session.id);
       const rank = (c: Candidate) => (c.session.archived ? 0 : 2) + Number(c.locator.path.endsWith('.jsonl'));
       if (!old || rank(candidate) > rank(old) || rank(candidate) === rank(old) && session.updated > old.session.updated) found.set(session.id, candidate);
