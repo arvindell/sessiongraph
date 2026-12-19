@@ -2,7 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { syncCheckpoints, syncProgress } from './background-cloud';
 import { changeProjects, sameSelection, type ProjectPolicy } from './cloud-projects';
 import { cloudClient, cloudSync } from './cloud-sync';
-import { changeConnections, connections, legacy, localOnly, progressKey, readToken, workspace, type Connection } from './cloud-workspaces';
+import { changeConnections, connections, credentialError, legacy, localOnly, progressKey, readToken, workspace, type Connection } from './cloud-workspaces';
 import { invalid, LibraryError, localPath } from './library-query';
 import type { LibraryService } from './library-service';
 import type { SessionGraphStore } from './store';
@@ -27,10 +27,11 @@ export function syncStatus(store: SessionGraphStore, slug?: string) {
     const progress = syncProgress(store, w.id);
     const sources = config?.sources.filter(s => selected.includes(s)) ?? [];
     const expired = w.expires <= Date.now();
-    const state = expired ? 'expired' : !config ? 'unconfigured' : !sources.length || w.auto && !autoImport ? 'paused'
+    const missing = credentialError(store, w.key);
+    const state = expired ? 'expired' : missing ? 'error' : !config ? 'unconfigured' : !sources.length || w.auto && !autoImport ? 'paused'
       : progress?.error ? 'error' : progress?.uploading ? 'syncing' : w.auto && !owner ? 'stopped' : 'ready';
     return { slug: w.slug, mode: mode(w), state, sources, projects: config?.projects, semantic: config?.semantic, expires: w.expires,
-      syncedAt: progress?.syncedAt, blocked: progress?.blocked, error: progress?.error };
+      syncedAt: progress?.syncedAt, blocked: progress?.blocked, error: missing ?? progress?.error };
   });
   return { histories, selected, sources, autoImport, lastImport: Math.max(0, ...sources.map(s => s.lastImport ?? 0)) || null,
     worker: { running: !!owner, pid: owner?.pid, error: store.setting<string | null>('workerError') }, workspaces };

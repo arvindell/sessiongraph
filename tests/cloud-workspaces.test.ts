@@ -554,6 +554,13 @@ test('logout stops the last automatic workspace even when its credential file di
   store.setting('selected', ['codex']);
   await configureCloud(store, ['codex'], false, undefined, async () => ({ mode: 'all', version: random(), ids: [] }), undefined, 'personal');
   await rm(credential(store, connections(store)[0].key));
+  const status = (await cli('status', '--to', 'personal')).data.workspaces[0];
+  assert.equal(status.state, 'error');
+  assert.match(status.error, /saved credential.*ssg login/);
+  const doctor = await cli('doctor');
+  assert.equal(doctor.exit, 1);
+  assert.ok(doctor.data.checks.some((c: any) => c.name === 'personal' && !c.ok && /credential/.test(c.message)));
+  assert.doesNotMatch(JSON.stringify(doctor), new RegExp(work.token));
   const result = await cli('logout', 'personal');
   assert.equal(result.exit, 1);
   assert.match(result.error.message, /Disconnected locally.*revoke/);

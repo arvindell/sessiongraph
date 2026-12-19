@@ -16,8 +16,15 @@ export const credential = (store: SessionGraphStore, id: string) => {
   return `${store.path}.${id}.cloud`;
 };
 export function readToken(store: SessionGraphStore, key: string) {
-  try { return readFileSync(credential(store, key), 'utf8').trim(); }
-  catch { throw new LibraryError('CLOUD_SYNC', 'Could not read the saved credential. Run ssg login again.'); }
+  try {
+    const token = readFileSync(credential(store, key), 'utf8').trim();
+    if (token) return token;
+  } catch { /* Missing or unreadable sidecar. */ }
+  throw new LibraryError('CLOUD_SYNC', 'Could not read the saved credential. Run ssg login again.');
+}
+export function credentialError(store: SessionGraphStore, key: string) {
+  try { readToken(store, key); }
+  catch (error) { return (error as LibraryError).message; }
 }
 export function workspaceList(store: SessionGraphStore) {
   return connections(store).map(({ id, slug, label, expires, auto, manual }) => ({
