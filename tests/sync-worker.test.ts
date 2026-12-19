@@ -1,9 +1,22 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { workerManager } from '../server/sync-worker';
+
+test('library directory aliases share one registration and either path can remove it', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'sg-worker-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const alias = join(home, 'alias'), agents = join(home, 'Library/LaunchAgents');
+  await symlink(home, alias, 'junction');
+  const manage = workerManager({ root: home }, { platform: 'darwin', home, async run() {} });
+  await manage(join(home, 'sessiongraph.sqlite'), 'enable');
+  await manage(join(alias, 'sessiongraph.sqlite'), 'enable');
+  assert.equal((await readdir(agents)).length, 1);
+  await manage(join(alias, 'sessiongraph.sqlite'), 'disable');
+  assert.deepEqual(await readdir(agents), []);
+});
 
 test('login worker uses a stable desktop launcher, isolated libraries and only its own files', async t => {
   const home = await mkdtemp(join(tmpdir(), 'sync worker & '));

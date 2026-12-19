@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { lstat, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
@@ -28,7 +28,11 @@ export function workerManager(installation: CLIInstallation | undefined, options
 } = {}): ManageWorker {
   const { platform = process.platform, home = homedir(), run = execute } = options;
   return async (path, action) => {
-    const directory = dirname(resolve(path));
+    const requested = dirname(resolve(path));
+    const directory = await realpath(requested).catch(error => {
+      if (error.code === 'ENOENT') return requested;
+      throw new LibraryError('SYNC_WORKER', 'Could not resolve the library directory.');
+    });
     const name = `ai.sessiongraph.watch.${fingerprint(directory).slice(0, 16)}`;
     const marker = `SessionGraph managed sync: ${name}`;
     const windows = platform === 'win32';
