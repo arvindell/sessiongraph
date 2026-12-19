@@ -10,6 +10,32 @@ import { readJSONL } from '../server/adapters/jsonl';
 import { codexRecord, codexUserText } from '../server/adapters/codex';
 import { claudeMessages } from '../server/adapters/claude';
 import type { Candidate, SessionAdapter } from '../server/adapters/types';
+import { codexAdapter } from '../server/adapters/codex';
+
+test('a suspended importer cannot overwrite the next owner’s snapshot or coverage after takeover', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'sg-takeover-'));
+  const first = new SessionGraphStore(join(dir, 'library.db')), second = new SessionGraphStore(first.path);
+  t.after(async () => { first.close(); second.close(); await rm(dir, { recursive: true, force: true }); });
+  const adapter = (revision: string): SessionAdapter => ({
+    ...codexAdapter, async detect() { return true; },
+    async discover() { return { projects: [], warnings: [], sessions: [{ session: blankSession('codex', 'one'), revision, locator: {} }] }; },
+    async read() {
+      if (revision === 'old') {
+        first.db.exec('UPDATE import_lock SET heartbeat=0');
+        const next = new Importer(second, [adapter('new')]);
+        next.sync(['codex']); await next.settled();
+      }
+      return { messages: [blankMessage(revision, 1, 'user')] };
+    },
+  });
+  const stale = new Importer(first, [adapter('old')]);
+  stale.sync(['codex']); await stale.settled();
+  assert.equal(stale.status.imported, 0);
+  assert.match(stale.status.errors.join(' '), /lock lost/);
+  assert.equal(first.revision('codex:one'), 'new');
+  assert.equal(first.getSession('codex:one')?.coverage?.history, 'complete');
+  assert.equal(first.sourceInfo('codex').error, undefined);
+});
 
 test('import progress uses the current source’s deduplicated total and counts failed sessions as processed', { timeout: 5000 }, async () => {
   const store = new SessionGraphStore(':memory:');

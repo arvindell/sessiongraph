@@ -105,11 +105,8 @@ export class LibraryService {
   }
   private configure(change: () => void) {
     if (this.importer.status.running || !this.store.acquireImport()) throw new LibraryError('IMPORT_BUSY', 'Another import is running. Try again when it finishes.');
-    try {
-      this.store.db.exec('BEGIN IMMEDIATE');
-      try { change(); this.store.db.exec('COMMIT'); }
-      catch (error) { this.store.db.exec('ROLLBACK'); throw error; }
-    } finally { this.store.releaseImport(); }
+    try { this.store.importWrite(change); }
+    finally { this.store.releaseImport(); }
     return { selected: this.store.selected(), paths: this.store.setting('sourcePaths') || {}, autoImport: this.store.autoImportEnabled(), historyRetained: true };
   }
   configureClient(ids: string[], autoImport: boolean, assertConnected?: () => void) {
@@ -159,7 +156,7 @@ export class LibraryService {
     if (!options.dryRun && options.confirmed !== true) invalid('Purging saved history requires confirmation. Use --dry-run to preview, or --yes to delete.');
     if (this.importer.status.running || !this.store.acquireImport()) throw new LibraryError('IMPORT_BUSY', 'Another import is running. Try again when it finishes.');
     try {
-      this.store.db.exec('BEGIN IMMEDIATE');
+      this.store.beginImportWrite();
       let result: { sources: string[]; deleted: ReturnType<SessionGraphStore['purgeSources']>; handoffs: ReturnType<typeof findPurgeHandoffs> };
       let preview: string | undefined;
       try {

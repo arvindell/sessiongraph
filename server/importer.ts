@@ -35,13 +35,20 @@ export class Importer {
       if (!this.store.autoImportEnabled() || !ids.length) { this.store.releaseImport(); return this.status; }
     } else if (ids && save) {
       const selected = [...new Set(ids)];
-      pinSourceRoots(this.store, selected, this.store.selected().filter(id => !selected.includes(id)));
-      this.store.setting('selected', selected);
+      try {
+        this.store.importWrite(() => {
+          pinSourceRoots(this.store, selected, this.store.selected().filter(id => !selected.includes(id)));
+          this.store.setting('selected', selected);
+        });
+      } catch (error) { this.store.releaseImport(); throw error; }
     }
     const started = performance.now();
     this.status = { running: true, discovered: 0, imported: 0, unchanged: 0, failed: 0, errors: [], warnings: [], timings: { totalMs: 0, sources: {} } };
     const heartbeat = setInterval(() => this.store.heartbeat(), 5000);
-    this.job = this.run(ids || this.store.selected()).catch(error => { this.status.failed++; this.report('errors', storageFailure(error)?.message ?? 'Import failed. Try again.'); }).finally(() => {
+    this.job = this.run(ids || this.store.selected()).catch(error => {
+      this.status.failed++;
+      this.report('errors', error instanceof LibraryError ? error.message : storageFailure(error)?.message ?? 'Import failed. Try again.');
+    }).finally(() => {
       clearInterval(heartbeat);
       try { this.store.releaseImport(); } catch (error) { this.status.failed++; this.report('errors', storageFailure(error)?.message ?? 'Could not release the import lock.'); }
       this.status.running = false; this.status.source = undefined; this.status.progress = undefined; this.job = undefined;
@@ -94,6 +101,7 @@ export class Importer {
         if (discoveryErrors.length) this.status.failed++;
         this.store.recordSource(adapter.id, [...discoveryErrors, failed ? `${failed} ${failed === 1 ? 'session' : 'sessions'} failed to import. Run sync to retry.` : ''].filter(Boolean).join(' ') || undefined, changed);
       } catch (error) {
+        if (error instanceof LibraryError && error.code === 'IMPORT_BUSY') throw error;
         const detail = storageFailure(error)?.message ?? (error instanceof Error ? error.message : 'Import failed.');
         const message = `${adapter.name}: ${detail}`;
         this.report('errors', message); this.status.failed++; this.store.recordSource(adapter.id, message, changed);
@@ -128,6 +136,7 @@ export class Importer {
       finally { timing.commitMs += performance.now() - commitStarted; }
       this.status.imported++;
     } catch (error) {
+      if (error instanceof LibraryError && error.code === 'IMPORT_BUSY') throw error;
       this.status.failed++;
       const detail = storageFailure(error)?.message ?? (error instanceof Error ? error.message : 'Session import failed.');
       if (this.status.errors.length < 30) this.report('errors', `${adapter.name}: ${detail}`);

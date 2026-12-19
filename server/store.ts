@@ -55,7 +55,7 @@ const SEMANTIC_SCHEMA = `
 
 /** SessionGraph owns this database. No adapter opens or modifies a harness database. */
 export class SessionGraphStore {
-  private owner = randomUUID();
+  private owner?: string;
   private derivedQueue: string[] = [];
   readonly db: DatabaseSync;
   constructor(readonly path = databasePath(), options: { readOnly?: boolean } = {}) {
@@ -278,21 +278,45 @@ export class SessionGraphStore {
     return deleted;
   }
   acquireImport() {
+    if (this.owner) return false;
+    const owner = randomUUID();
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const lock = this.db.prepare('SELECT * FROM import_lock WHERE id=1').get();
-      if (lock && lock.owner !== this.owner) {
+      if (lock) {
         let live = true; try { process.kill(Number(lock.pid), 0); } catch (error) { live = (error as NodeJS.ErrnoException).code === 'EPERM'; }
         if (live && Date.now() - Number(lock.heartbeat) < 300_000) { this.db.exec('ROLLBACK'); return false; }
       }
-      this.db.prepare('INSERT OR REPLACE INTO import_lock VALUES (1,?,?,?)').run(this.owner, process.pid, Date.now());
-      this.db.exec('COMMIT'); return true;
+      this.db.prepare('INSERT OR REPLACE INTO import_lock VALUES (1,?,?,?)').run(owner, process.pid, Date.now());
+      this.db.exec('COMMIT');
+      this.owner = owner;
+      return true;
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }
   }
-  heartbeat() { this.db.prepare('UPDATE import_lock SET heartbeat=? WHERE owner=?').run(Date.now(), this.owner); }
+  heartbeat() { if (this.owner) this.db.prepare('UPDATE import_lock SET heartbeat=? WHERE owner=?').run(Date.now(), this.owner); }
+  /** Fence resumed writers inside the same transaction as their durable writes.
+   * Staging tables are connection-private and need no ownership checks. */
+  beginImportWrite() {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      if (this.owner && statement(this.db, 'SELECT owner FROM import_lock WHERE id=1').get()?.owner !== this.owner)
+        throw new LibraryError('IMPORT_BUSY', 'Import lock lost. Run sync again.');
+    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+  }
+  importWrite<T>(write: () => T) {
+    this.beginImportWrite();
+    try {
+      const result = write();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+  }
   /** Any process holds a live import lock (heartbeats every 5 seconds). */
   importActive() { const lock = this.db.prepare('SELECT heartbeat FROM import_lock WHERE id=1').get(); return Boolean(lock && Date.now() - Number(lock.heartbeat) < 30_000); }
-  releaseImport() { this.db.prepare('DELETE FROM import_lock WHERE owner=?').run(this.owner); }
+  releaseImport() {
+    if (this.owner) this.db.prepare('DELETE FROM import_lock WHERE owner=?').run(this.owner);
+    this.owner = undefined;
+  }
   getSession(id: string): Session | undefined {
     return readSession(this.db, id)?.session;
   }
@@ -342,20 +366,16 @@ export class SessionGraphStore {
     const unchanged = saved && sessionUnchanged(saved, metadata, candidate.locator);
     if (unchanged && candidate.todos === undefined) return false;
     // Discovery never sets the history revision: that is recorded only with imported history.
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
+    return this.importWrite(() => {
       if (!unchanged) writeSession(this.db, metadata, candidate.locator);
       writeNativeTodos(this.db, s.id, candidate.todos, s.updated || null);
-      this.db.exec('COMMIT');
       return !unchanged;
-    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+    });
   }
   /** One transaction per discovery; unchanged projects are not rewritten. */
   saveProjects(projects: Project[], source: string) {
     if (!projects.length) return;
-    this.db.exec('BEGIN IMMEDIATE');
-    try { for (const project of projects) writeProject(this.db, project, source); this.db.exec('COMMIT'); }
-    catch (error) { this.db.exec('ROLLBACK'); throw error; }
+    this.importWrite(() => { for (const project of projects) writeProject(this.db, project, source); });
   }
   /** Connection-private, disk-backed staging: readers continue seeing the old snapshot.
    * Each page commits independently; a crash drops the TEMP table, not saved history. */
@@ -446,7 +466,7 @@ export class SessionGraphStore {
     // events, whole-database fingerprints). Keep the saved rows, events,
     // commits and search/semantic caches; only record the new revision.
     const unchanged = previous?.historyRevision === historyRevision && Boolean(previous.coverage?.importedAt) && previous.commits?.version === COMMIT_EXTRACTOR_VERSION;
-    this.db.exec('BEGIN IMMEDIATE');
+    this.beginImportWrite();
     try {
       if (unchanged) {
         this.writePullRequests(s.id, candidate.pullRequests);
@@ -515,15 +535,17 @@ export class SessionGraphStore {
     finally { this.discardHistory(); }
   }
   recordSource(id: string, error?: string, changed = false) {
-    this.db.prepare('INSERT INTO sources VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET last_import=excluded.last_import,error=excluded.error').run(id, Date.now(), error || null);
-    if (changed) this.setting('importRevision', randomUUID());
+    this.importWrite(() => {
+      this.db.prepare('INSERT INTO sources VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET last_import=excluded.last_import,error=excluded.error').run(id, Date.now(), error || null);
+      if (changed) this.setting('importRevision', randomUUID());
+    });
   }
   failed(id: string, error: string) {
-    const session = this.getSession(id);
-    if (!session) return;
-    const imported = Boolean(session.coverage?.importedAt);
-    this.db.prepare('UPDATE sessions SET coverage=?, coverage_note=? WHERE id=?')
-      .run(imported ? 'partial' : 'pending', `Latest import failed: ${error}${imported ? ' Showing the previous saved history.' : ''}`, id);
+    this.importWrite(() => {
+      const imported = Boolean(this.getSession(id)?.coverage?.importedAt);
+      this.db.prepare('UPDATE sessions SET coverage=?, coverage_note=? WHERE id=?')
+        .run(imported ? 'partial' : 'pending', `Latest import failed: ${error}${imported ? ' Showing the previous saved history.' : ''}`, id);
+    });
   }
   sourceInfo(id: string) {
     const row = this.db.prepare('SELECT * FROM sources WHERE id=?').get(id);
