@@ -153,7 +153,7 @@ export class LibraryService {
       this.store.setting('sourcePaths', paths);
     });
   }
-  purgeSources(ids: string[], options: { all?: boolean; dryRun?: boolean; confirmed?: boolean } = {}) {
+  purgeSources(ids: string[], options: { all?: boolean; dryRun?: boolean; confirmed?: boolean; preview?: string } = {}) {
     if (!!options.all === !!ids.length) invalid('Choose source IDs or --all.');
     if (options.dryRun && options.confirmed) invalid('Choose a dry run or a confirmed purge, not both.');
     if (!options.dryRun && options.confirmed !== true) invalid('Purging saved history requires confirmation. Use --dry-run to preview, or --yes to delete.');
@@ -161,6 +161,7 @@ export class LibraryService {
     try {
       this.store.db.exec('BEGIN IMMEDIATE');
       let result: { sources: string[]; deleted: ReturnType<SessionGraphStore['purgeSources']>; handoffs: ReturnType<typeof findPurgeHandoffs> };
+      let preview: string | undefined;
       try {
         // The write transaction also serializes final handoff renames, so a
         // concurrent launch cannot recreate a file after this scan and deletion.
@@ -168,11 +169,17 @@ export class LibraryService {
         const known = [...new Set([...this.importer.adapters.map(adapter => adapter.id), ...this.store.savedSources(), ...handoffs.sources])];
         for (const id of ids) if (!known.includes(id)) invalid(`Unknown source "${id}". Run sessiongraph sources list.`);
         const sources = [...new Set(options.all ? known : ids)];
+        if (options.dryRun || options.preview !== undefined) {
+          const histories = this.store.db.prepare(`SELECT id,revision,history_revision,imported_at FROM sessions
+            WHERE source IN (SELECT value FROM json_each(?)) ORDER BY id`).all(JSON.stringify(sources));
+          preview = fingerprint([sources, histories, handoffs.paths.toSorted(), this.store.selected().filter(id => sources.includes(id))]);
+          if (options.preview !== undefined && options.preview !== preview) invalid('History changed. Preview the purge again.');
+        }
         result = { sources, handoffs, deleted: this.store.purgeSources(sources, options.dryRun === true) };
         this.store.db.exec('COMMIT');
       } catch (error) { this.store.db.exec('ROLLBACK'); throw error; }
       const cleanup = options.dryRun ? { removed: result.handoffs.paths.length, warnings: [] } : removePurgeHandoffs(result.handoffs.paths);
-      return { dryRun: options.dryRun === true, sources: result.sources, deleted: { ...result.deleted, handoffFiles: cleanup.removed },
+      return { dryRun: options.dryRun === true, preview, sources: result.sources, deleted: { ...result.deleted, handoffFiles: cleanup.removed },
         warnings: [...result.handoffs.warnings, ...cleanup.warnings] };
     } finally { this.store.releaseImport(); }
   }

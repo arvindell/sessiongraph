@@ -306,6 +306,7 @@ export async function runCli(argv: string[], io: CLIOptions = {}): Promise<numbe
       case 'sources setup': data = await library.setupSources(args, { detected: options.detected === true, path: text('path'), defaultPath: options['default-path'] === true, autoImport: options['auto-import'] === undefined ? undefined : options['auto-import'] === 'on' }); break;
       case 'sources remove': data = library.removeSources(args, options.all === true); break;
       case 'sources purge': {
+        let reviewed: string | undefined;
         if (!options['dry-run'] && !options.yes) {
           const preview = library.purgeSources(args, { all: options.all === true, dryRun: true });
           stderr(human(command, preview) + '\n');
@@ -317,8 +318,9 @@ export async function runCli(argv: string[], io: CLIOptions = {}): Promise<numbe
             finally { input.close(); }
           })();
           if (!confirmed) { emit({ ...preview, cancelled: true }, 'Purge cancelled. No history deleted.'); return 0; }
+          reviewed = preview.preview;
         }
-        data = library.purgeSources(args, { all: options.all === true, dryRun: options['dry-run'] === true, confirmed: !options['dry-run'] });
+        data = library.purgeSources(args, { all: options.all === true, dryRun: options['dry-run'] === true, confirmed: !options['dry-run'], preview: reviewed });
         break;
       }
       case 'sources sync':

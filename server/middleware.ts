@@ -140,10 +140,11 @@ export async function sessionGraphMiddleware(req: IncomingMessage, res: ServerRe
       if (req.method !== 'POST') { res.setHeader('Allow', 'POST'); return json(405, { error: 'Method not allowed.' }); }
       const value = await body(req);
       if (!value || typeof value !== 'object' || Array.isArray(value)
-        || Object.keys(value).some(key => !['sources', 'all', 'dryRun', 'confirmed'].includes(key))
+        || Object.keys(value).some(key => !['sources', 'all', 'dryRun', 'confirmed', 'preview'].includes(key))
+        || value.preview !== undefined && typeof value.preview !== 'string'
         || value.sources !== undefined && (!Array.isArray(value.sources) || value.sources.some((source: unknown) => typeof source !== 'string'))
         || ['all', 'dryRun', 'confirmed'].some(key => value[key] !== undefined && typeof value[key] !== 'boolean')) return json(400, { error: 'Choose source IDs or all, and a dry run or confirmed purge.' });
-      return json(200, new LibraryService(store, importer).purgeSources(value.sources || [], { all: value.all, dryRun: value.dryRun, confirmed: value.confirmed }));
+      return json(200, new LibraryService(store, importer).purgeSources(value.sources || [], { all: value.all, dryRun: value.dryRun, confirmed: value.confirmed, preview: value.preview }));
     }
     if (url.pathname === '/api/sessiongraph/import') {
       if (req.method === 'GET') return json(200, importer.status);

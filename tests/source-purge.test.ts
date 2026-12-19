@@ -228,6 +228,14 @@ test('CLI purge requires explicit confirmation, supports cancellation and previe
   assert.equal(preview.code, 0); assert.equal(JSON.parse(preview.out).data.deleted.sessions, 1);
   const declined = await run(['codex'], async prompt => { assert.match(prompt, /Permanently purge/); return false; });
   assert.equal(declined.code, 0); assert.match(declined.out, /cancelled/); assert.match(declined.err, /Would purge/);
+  const changed = await run(['--all'], async () => {
+    const other = new SessionGraphStore(path);
+    try { seed(other, 'cursor'); } finally { other.close(); }
+    return true;
+  });
+  assert.equal(changed.code, 2);
+  assert.match(changed.err, /History changed/);
+  assert.equal(JSON.parse((await run(['--all', '--dry-run', '--json'])).out).data.deleted.sessions, 2);
   const removed = await run(['codex'], async () => true);
   assert.equal(removed.code, 0); assert.match(removed.out, /Purged sources: codex/);
   const repeated = await run(['codex', '--yes', '--json']);
