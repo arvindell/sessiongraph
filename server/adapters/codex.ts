@@ -13,7 +13,7 @@ import { recordedAttachments } from './attachments';
 const root = () => sourcePath('codex') || sourceEnv().CODEX_HOME || join(sourceHome(), '.codex');
 // The native session ID survives moves. The cache key must not survive
 // switching homes or replacing a rollout with a same-size, same-mtime copy.
-const revision = (path: string, s: Stats) => digest([13, path, s.dev, s.ino, s.ctimeMs, s.mtimeMs, s.size]);
+const revision = (path: string, s: Stats) => digest([14, path, s.dev, s.ino, s.ctimeMs, s.mtimeMs, s.size]);
 function changedPaths(value: unknown): string[] {
   if (!value || typeof value !== 'object') return [];
   const changes = Array.isArray(value) ? value : Object.entries(value).map(([path, change]) => ({ ...(change && typeof change === 'object' ? change : {}), path }));

@@ -82,6 +82,16 @@ test('Codex deduplicates native replays across pages but preserves identical ind
   assert.equal(store.getSession('codex:one')?.activity?.userMessages, 203);
 });
 
+test('data-prefixed prompts survive while inline media stays out of conversation fragments', async t => {
+  const { dir, library, store, rollout } = await fixture(t);
+  const text = 'data: please compare the two columns';
+  await rollout(dir, prompt(text), prompt('data:image/png;base64,AQID'), prompt('DATA:;base64,AQID'));
+  await library.setupSources(['codex'], { path: dir });
+  await library.importSessions();
+  assert.equal(store.getSession('codex:one')?.activity?.userMessages, 1);
+  assert.deepEqual(store.messages('codex:one').messages.flatMap(m => m.fragments.map(f => f.text)), [text]);
+});
+
 test('a worker inherits the approved history location without inheriting shell credentials', async t => {
   const { dir, library, open, rollout } = await fixture(t);
   const before = process.env.CODEX_HOME;

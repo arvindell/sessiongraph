@@ -13,7 +13,9 @@ export const blankSession = (source: string, nativeID: string, directory = ''): 
 });
 export const blankMessage = (id: string, time: number, role: ImportedMessage['role']): ImportedMessage => ({ id, time, role, fragments: [], files: [], tools: [] });
 export function addText(message: ImportedMessage, value: unknown, kind: Fragment['kind']) {
-  if (typeof value !== 'string' || !value.trim() || value.startsWith('data:')) return;
+  if (typeof value !== 'string' || !value.trim()) return;
+  // Skip inline media, not ordinary prompts such as "data: compare these".
+  if (/^\s*data:(?:[\w.+-]+\/[\w.+-]+)?(?:;[^,\s;]+)*,/i.test(value)) return;
   message.fragments.push({ text: value, kind, time: message.time });
 }
 export function toolText(message: ImportedMessage, value: unknown, depth = 0) {
