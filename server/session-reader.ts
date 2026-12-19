@@ -68,7 +68,14 @@ const bodies = new WeakMap<TimelineItem, string>();
 function bodyOf(item: TimelineItem) {
   if (item.kind !== 'tool_call' && item.kind !== 'tool_result') return item.text || item.output || item.input || '';
   let body = bodies.get(item);
-  if (body === undefined) bodies.set(item, body = readable(item.kind === 'tool_call' ? item.input || item.text || '' : item.output || item.text || ''));
+  if (body === undefined) {
+    // Some providers record the entire execution as one event. Keep both
+    // fields in the same pageable body so offsets and search agree.
+    const input = item.input || (item.kind === 'tool_call' ? item.text : '');
+    const output = item.output || (item.kind === 'tool_result' ? item.text : '');
+    body = input && output ? `Input:\n${readable(input)}\nOutput:\n${readable(output)}` : readable(input || output || '');
+    bodies.set(item, body);
+  }
   return body;
 }
 const named = (item: TimelineItem) => item.kind !== 'message' && item.kind !== 'reasoning' && item.name && item.name !== item.kind ? item.name : undefined;

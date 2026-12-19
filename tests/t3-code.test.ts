@@ -168,6 +168,18 @@ test('T3 V2 imports app threads, ordered activity, explicit lineage, and strong 
   assert.equal(page.messages[1].events?.[0].kind, 'tool_result');
   assert.equal(page.messages[1].events?.[0].exitCode, 7);
   assert.equal(page.messages[1].events?.[0].callID, 'command-native');
+  const service = new LibraryService(new SessionGraphStore(':memory:'), []);
+  try {
+    service.store.upsert(parent);
+    service.store.replace(parent, page.messages, false);
+    const tools = service.readSession(parent.session.id, { view: 'tools' });
+    assert.ok('events' in tools);
+    const event = tools.events.find(e => e.text.includes('old contents'))!;
+    assert.match(event.text, /cat file.txt[\s\S]+old contents/);
+    const focused = service.readSession(parent.session.id, { view: 'all', around: event.id, context: 0 });
+    assert.ok('events' in focused);
+    assert.equal(focused.events[0].text, event.text);
+  } finally { service.close(); }
   assert.deepEqual(page.messages[2].files.map(f => f.path), ['/fixture/project/file.txt']);
   assert.deepEqual(page.messages[3].files, []);
   assert.equal(page.messages[4].events?.[0].kind, 'message');
