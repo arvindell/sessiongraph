@@ -149,6 +149,41 @@ test('a Git origin change invalidates preview and automatic acknowledgements wit
   assert.equal((await cli('sync', '--dry-run')).data.workspaces[0].unchanged, 0);
 });
 
+test('a full wave of rejected uploads cannot starve a later healthy snapshot', async t => {
+  const { open } = await fixture(t);
+  const store = open(), version = random();
+  t.after(() => store.close());
+  saveGrants(store, undefined, [grant('work')]);
+  store.setting('selected', ['codex']);
+  const policy = { version, mode: 'all' as const, ids: [] };
+  await configureCloud(store, ['codex'], false, undefined, async () => policy);
+  for (let i = 0; i < 9; i++) history(store, `item${i}`);
+  const attempts: string[] = [];
+  let healthy = '';
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    if (init.method === 'PUT') return new Response();
+    const body = JSON.parse(String(init.body));
+    if (url.endsWith('/projects')) return Response.json(policy);
+    if (url.endsWith('/check')) {
+      healthy ||= body.ids.at(-1);
+      return Response.json({ projectVersion: version, revisions: body.ids.map(() => null) });
+    }
+    if (url.endsWith('/start')) {
+      attempts.push(body.session.id);
+      if (body.session.id !== healthy) return new Response(null, { status: 413 });
+      return Response.json({ ticket: 't', uploads: [{ url: 'https://test.s3.us-east-1.amazonaws.com/part', headers: {} }] });
+    }
+    return Response.json({ saved: true });
+  });
+  for (let i = 0; i < 2; i++) {
+    const cloud = new BackgroundCloud(store);
+    cloud.check(); await cloud.idle();
+    assert.match(backgroundStatus(store).cloud!.error!, /8 failed/);
+  }
+  assert.equal(attempts.filter(id => id === healthy).length, 1);
+  assert.equal(attempts.length, 17);
+});
+
 test('one-time uploads recheck source approval after receiving remote checkpoints', async t => {
   const { open, cli } = await fixture(t);
   const store = open(), work = grant('work'), version = random();

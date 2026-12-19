@@ -27,6 +27,11 @@ interface Selection {
 export const cloudOrigin = 'https://app.sessiongraph.ai';
 const sha = (data: Uint8Array) => createHash('sha256').update(data).digest('hex');
 const cloudError = (message: string) => new LibraryError('CLOUD_SYNC', message);
+// A payload rejection belongs to one snapshot. Authentication, policy and
+// connectivity failures still stop the pass and use the workspace backoff.
+class RejectedSnapshot extends LibraryError {
+  constructor(message: string) { super('CLOUD_SYNC', message); }
+}
 const reference = (id: string) => fingerprint(['session', id]);
 const redact = (text: string) => text
   .replace(/-----BEGIN [\w ]*PRIVATE KEY-----[\s\S]*?-----END [\w ]*PRIVATE KEY-----/g, '[private key]')
@@ -72,7 +77,7 @@ function pack(store: SessionGraphStore, selected: Session, tools: boolean) {
   let entries: string[] = [], bytes = 0;
   const bits = Buffer.alloc(2048);
   function flush() {
-    if (parts.length >= 64) throw cloudError(`Session ${selected.id} exceeds the 64-block upload limit.`);
+    if (parts.length >= 64) throw new RejectedSnapshot(`Session ${selected.id} exceeds the 64-block upload limit.`);
     parts.push(gzipSync(`{"filter":"${bits.toString('base64')}","entries":[${entries.join(',')}]}`));
     bits.fill(0); entries = []; bytes = 0;
   }
@@ -148,6 +153,8 @@ export function cloudClient(token: string, signal?: AbortSignal, current?: () =>
       if (response.ok) return response.json() as Promise<T>;
       await response.body?.cancel();
       if (route === 'logout' && response.status === 401) return { revoked: true } as T;
+      if ((route === 'start' || route === 'commit') && [400, 413, 422].includes(response.status))
+        throw new RejectedSnapshot(`Cloud rejected a session (${response.status}).`);
       // Checkpoints and commits for the same ticket are idempotent. A new
       // start, on the other hand, reserves more space in the workspace.
       if (route === 'start' || response.status < 500 || attempt >= 3)
@@ -168,6 +175,7 @@ export function cloudClient(token: string, signal?: AbortSignal, current?: () =>
       const url = new URL(grant.url);
       if (url.protocol !== 'https:' || !/^[a-z0-9-]+\.s3\.[a-z0-9-]+\.amazonaws\.com$/.test(url.hostname)) throw cloudError('Invalid upload destination.');
       const response = await fetch(url, { method: 'PUT', headers: grant.headers, body: new Uint8Array(data), redirect: 'error', signal: timeout() });
+      if (response.status === 413) throw new RejectedSnapshot('A session exceeded the upload size limit.');
       if (!response.ok) throw cloudError(`Private upload failed (${response.status}). Run ssg sync again to resume.`);
     },
   };
@@ -214,6 +222,8 @@ export async function cloudSync(store: SessionGraphStore, options: Selection, tr
   const token = process.env.SESSIONGRAPH_CLOUD_TOKEN;
   if (!transport && !token) return invalid('Set SESSIONGRAPH_CLOUD_TOKEN to a workspace sync token.');
   const remote = transport ?? cloudClient(token!, options.signal);
+  const rejected = new Set<string>();
+  let rejection: RejectedSnapshot | undefined;
   const pending = (s: Session) => !checkpoints || checkpoints.pending(s, describe(s, tools, automatedProviders).revision);
   let candidates = selected;
   if (background) {
@@ -278,13 +288,20 @@ export async function cloudSync(store: SessionGraphStore, options: Selection, tr
             if (checkpoints && !options.semantic) confirmed.push(session.id);
             continue;
           }
-          const blocks = pack(store, session, tools);
-          const parts = blocks.map(b => ({ bytes: b.length, sha256: sha(b) }));
-          const { ticket, uploads } = await remote.start({ version: 1, previous, ...info, parts });
-          if (uploads.length !== parts.length) throw cloudError('Invalid upload grant.');
-          for (const [i, block] of blocks.entries()) { guard(); await remote.put(uploads[i], block); }
-          guard();
-          if (!(await remote.commit(ticket)).saved) throw cloudError('Cloud did not confirm the upload.');
+          try {
+            const blocks = pack(store, session, tools);
+            const parts = blocks.map(b => ({ bytes: b.length, sha256: sha(b) }));
+            const { ticket, uploads } = await remote.start({ version: 1, previous, ...info, parts });
+            if (uploads.length !== parts.length) throw cloudError('Invalid upload grant.');
+            for (const [i, block] of blocks.entries()) { guard(); await remote.put(uploads[i], block); }
+            guard();
+            if (!(await remote.commit(ticket)).saved) throw cloudError('Cloud did not confirm the upload.');
+          } catch (error) {
+            if (!(error instanceof RejectedSnapshot)) throw error;
+            rejected.add(session.id);
+            rejection ??= error;
+            continue;
+          }
           result.uploaded++;
           if (checkpoints && !options.semantic) {
             confirmed.push(session.id);
@@ -300,7 +317,7 @@ export async function cloudSync(store: SessionGraphStore, options: Selection, tr
       if (options.semantic && indexed && remote.index) {
         const items: SemanticItem[] = [];
         for (const [i, session] of batch.entries()) {
-          if (!allowed(session)) continue;
+          if (!allowed(session) || rejected.has(session.id)) continue;
           const { session: { id }, revision } = describe(session, tools, automatedProviders);
           if (indexed[i] === revision && revisions[i] === revision) { result.semantic!++; continue; }
           const chunks = semanticChunks(store, session);
@@ -318,7 +335,7 @@ export async function cloudSync(store: SessionGraphStore, options: Selection, tr
       }
       if (checkpoints) {
         guard();
-        if (options.semantic) checkpoints.confirmed(batch.filter(allowed).map(s => s.id));
+        if (options.semantic) checkpoints.confirmed(batch.filter(s => allowed(s) && !rejected.has(s.id)).map(s => s.id));
         // During an initial backfill, let freshly imported messages take
         // priority over older batches on the next scheduler tick.
         if (background && (refresh || store.setting('importRevision') !== importRevision)) break;
@@ -328,6 +345,7 @@ export async function cloudSync(store: SessionGraphStore, options: Selection, tr
     if (error instanceof LibraryError) throw error;
     throw cloudError(`Cloud sync interrupted after ${result.uploaded} uploads.${background ? '' : ' Run ssg sync again to resume.'}`);
   }
+  if (rejection) throw cloudError(`${rejection.message} ${rejected.size} failed; ${result.uploaded} uploaded.`);
   return result;
 }
 
