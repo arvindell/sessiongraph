@@ -12,6 +12,8 @@ import { codexAdapter } from '../server/adapters/codex';
 import { connections, credential, identifyLegacy, progressKey, saveGrants, workspaceList } from '../server/cloud-workspaces';
 import { fingerprint } from '../server/library-query';
 import { SessionGraphStore } from '../server/store';
+import { semanticVersion } from '../server/semantic/text';
+import { MODEL_KEY } from '../server/semantic/model';
 
 const random = () => randomBytes(32).toString('base64url');
 const hash = (s: string) => createHash('sha256').update(s).digest('hex');
@@ -70,6 +72,34 @@ test('one-time uploads recheck source approval after receiving remote checkpoint
   const result = await cli('sync', '--to', 'work', '--yes');
   assert.match(result.data.workspaces[0].error, /settings changed/);
   assert.deepEqual(calls, ['check']);
+});
+
+test('disabling semantic search while committing a conversation stops vector export', async t => {
+  const { open, cli } = await fixture(t);
+  const store = open(), version = random();
+  t.after(() => store.close());
+  saveGrants(store, undefined, [grant('work')]);
+  store.setting('selected', ['codex']);
+  store.setting('semantic', { enabled: true });
+  const s = history(store);
+  store.db.prepare('INSERT INTO semantic_sessions VALUES (?,?,?,?,?)').run(s.id, semanticVersion(s), MODEL_KEY, 1, 1);
+  store.db.prepare('INSERT INTO semantic_chunks VALUES (?,?,?,?)').run(s.id, 0, 'excerpt', Buffer.from(new Float32Array(768).fill(1).buffer));
+  const policy = { version, mode: 'all' as const, ids: [] };
+  await configureCloud(store, ['codex'], false, undefined, async () => policy);
+  let indexed = false;
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    if (init.method === 'PUT') return new Response();
+    if (url.endsWith('/projects')) return Response.json(policy);
+    if (url.endsWith('/check')) return Response.json({ projectVersion: version, revisions: [null], indexed: [null] });
+    if (url.endsWith('/start')) return Response.json({ ticket: 't', uploads: [{ url: 'https://test.s3.us-east-1.amazonaws.com/part', headers: {} }] });
+    if (url.endsWith('/commit')) store.setting('semantic', { enabled: false });
+    if (url.endsWith('/index')) indexed = true;
+    return Response.json({ saved: true, indexed: 1 });
+  });
+  const result = await cli('sync', '--to', 'work', '--semantic');
+  assert.match(result.data.workspaces[0].error, /settings changed/);
+  assert.equal(indexed, false);
+  assert.equal(store.db.prepare('SELECT * FROM workspace_checkpoints').get(), undefined);
 });
 
 test('browser login verifies callback state and exchanges a verifier only with Cloud; a second login reuses the device', async t => {

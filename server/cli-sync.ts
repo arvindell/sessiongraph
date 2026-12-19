@@ -72,12 +72,13 @@ async function upload(store: SessionGraphStore, target: Connection, options: Syn
   const owner = store.setting<{ owner: string }>('foregroundSync')?.owner;
   const selected = store.selected();
   const sources = (saved?.sources ?? selected).filter(s => selected.includes(s) && (!options.source || (options.source as string[]).includes(s)));
+  const enabled = () => store.setting<{ enabled: boolean }>('semantic')?.enabled === true;
+  const semantic = !!(options.semantic || saved?.semantic && enabled());
   const current = () => {
     const active = store.selected();
     return (dryRun || owner === store.setting<{ owner: string }>('foregroundSync')?.owner) &&
-      generation === store.setting('cloudGeneration') && sources.every(s => active.includes(s));
+      generation === store.setting('cloudGeneration') && sources.every(s => active.includes(s)) && (!semantic || enabled());
   };
-  const semantic = !!(options.semantic || saved?.semantic && store.setting<{ enabled: boolean }>('semantic')?.enabled);
   const previous = syncProgress(store, id);
   const base = { slug, mode: token ? 'one-time' : mode(target) };
   if (!sources.length) return { ...base, error: 'No approved sources selected. Run ssg sync --configure.' };
