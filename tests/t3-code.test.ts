@@ -333,6 +333,23 @@ test('T3 OpenCode edit labels stay tool activity; real file paths and other prov
   assert.equal(byID.get('item:nested-write')!.files[0].path, '/fixture/src/write');
   assert.equal(byID.get('item:source-file')!.files[0].path, '/fixture/src/patch.ts');
   assert.deepEqual(byID.get('item:failed-file')!.files, []);
+  const store = new SessionGraphStore(':memory:');
+  try {
+    store.upsert(candidate);
+    store.replace(candidate, page.messages, false);
+    for (const tools of [false, true]) {
+      const entries: { kind: string; text: string }[] = [];
+      await cloudSync(store, { tools, dryRun: false }, {
+        async projects() { return { version: 'v', mode: 'all', ids: [] }; },
+        async check() { return { projectVersion: 'v', revisions: [null] }; },
+        async start() { return { ticket: 'fixture', uploads: [{ url: 'fixture', headers: {} }] }; },
+        async put(_, bytes) { entries.push(...JSON.parse(gunzipSync(bytes).toString()).entries); },
+        async commit() { return { saved: true }; },
+      });
+      assert.deepEqual(entries.filter(e => e.kind === 'File').map(e => e.text),
+        tools ? ['patch', 'edit', 'patch', '/fixture/patch', './patch', 'src/write', 'src/patch.ts'] : []);
+    }
+  } finally { store.close(); }
   assert.deepEqual(await readFile(path), before);
 }));
 

@@ -172,8 +172,7 @@ function discoverV2(db: DatabaseSync, path: string, databaseRevision: string) {
       linkedSessionIDs: providers && (providers.links.get(nativeID) || []) });
     const unavailable = providers?.unreadable.get(nativeID);
     const prs = readPullRequests?.(nativeID);
-    // Refresh older imports that treated attachments as missing conversation text.
-    const revisionParts = [6, row.updated_at, counts.get(nativeID), items.get(nativeID), providers?.links.get(nativeID)];
+    const revisionParts = [7, row.updated_at, counts.get(nativeID), items.get(nativeID), providers?.links.get(nativeID)];
     if (unavailable) revisionParts.push([...unavailable].sort());
     // Link mutations need not advance the thread timestamp.
     const revision = digest(prs ? [...revisionParts, prs] : revisionParts);
@@ -262,7 +261,10 @@ function v2Message(row: Row, directory: string): ImportedMessage {
       message.events = [eventFor(message, id, kind, file, '', { ...fields, callID: string(native.nativeId) || undefined })];
       return message;
     }
-    if (file && completed) message.files.push({ path: isAbsolute(file) ? file : join(directory, file), source: 'file change', steps: 1 });
+    if (file && completed) {
+      message.files.push({ path: isAbsolute(file) ? file : join(directory, file), source: 'file change', steps: 1 });
+      addText(message, file, 'File');
+    }
     message.events = [eventFor(message, id, 'file_change', file || name, '', fields)];
     return message;
   }
