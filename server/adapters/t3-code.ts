@@ -73,7 +73,7 @@ function aggregates(db: DatabaseSync, table: string, ids: string[], preferred = 
   const latest = names.has(preferred) ? preferred : 'updated_at';
   for (const batch of batches(ids)) {
     const placeholders = batch.map(() => '?').join(',');
-    for (const row of db.prepare(`SELECT thread_id, COUNT(*) AS n, MAX(${latest}) AS latest FROM ${table} WHERE thread_id IN (${placeholders}) GROUP BY thread_id`).all(...batch))
+    for (const row of db.prepare(`SELECT thread_id, COUNT(*) AS n, CAST(MAX(${latest}) AS TEXT) AS latest FROM ${table} WHERE thread_id IN (${placeholders}) GROUP BY thread_id`).all(...batch))
       result.set(string(row.thread_id), [Number(row.n), string(row.latest)]);
   }
   return result;

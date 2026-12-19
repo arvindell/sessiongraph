@@ -48,6 +48,12 @@ test('T3 run identity, subagent provenance, plans and attachment metadata reach 
     assert.equal(store.db.prepare('SELECT content FROM todos').get()?.content, 'Ship');
     assert.equal(store.db.prepare('SELECT bytes FROM attachments').get()?.bytes, 123);
     assert.equal(store.getSession('t3-code:parent')?.coverage?.history, 'complete');
+    // Neither count nor thread timestamps move when the last item is replaced.
+    db.exec('DELETE FROM orchestration_v2_projection_turn_items WHERE ordinal=3');
+    put('revised', 10, 'todo_list', { steps: [{ id: 'two', text: 'Verify', status: 'completed' }] });
+    importer.sync(['t3-code']); await importer.settled();
+    assert.equal(importer.status.imported, 1);
+    assert.equal(store.db.prepare('SELECT content FROM todos').get()?.content, 'Verify');
   } finally { store.close(); }
 }));
 
