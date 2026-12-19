@@ -1,7 +1,6 @@
 import { lstat, opendir } from 'node:fs/promises';
-import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
-import { sourcePath } from '../source-paths';
+import { sourceEnv, sourceHome, sourcePath } from '../source-paths';
 import { claudeSessionID } from './claude-transcripts';
 
 export interface ClaudeLocations {
@@ -146,14 +145,14 @@ export function createClaudeLocationScanner(options: ScanOptions) {
   };
 }
 
-export const activeClaudeHome = () => resolve(process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'));
+export const activeClaudeHome = () => resolve(sourceEnv().CLAUDE_CONFIG_DIR || join(sourceHome(), '.claude'));
 const scanComputer = createClaudeLocationScanner({
   roots: computerRoots, preferredHome: activeClaudeHome, excluded: excludedScanPaths(),
 });
 
 export async function claudeLocations(reuse = false): Promise<ClaudeLocations> {
   // Explicit configuration narrows the scan and remains library-isolated.
-  const configured = sourcePath('claude-code') || process.env.CLAUDE_CONFIG_DIR;
+  const configured = sourcePath('claude-code') || sourceEnv().CLAUDE_CONFIG_DIR;
   if (configured) return { homes: [resolve(configured)], warnings: [], pending: false };
   // Availability checks (including doctor) only need one usable home.
   if (reuse && await hasHistory(activeClaudeHome())) return { homes: [activeClaudeHome()], warnings: [], pending: false };

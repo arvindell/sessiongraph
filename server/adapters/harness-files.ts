@@ -1,3 +1,4 @@
+import { sourceEnv } from '../source-paths';
 import { readdirSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { localFileAdapter, json, jsonLines, object, text, time, type LocalHistory, type Raw } from './local-files';
@@ -8,6 +9,11 @@ import type { SessionAdapter } from './types';
 import { devinDesktopHistory, kiroHistory, muxHistory } from './harness-extra-formats';
 import { minimaxExtras, minimaxHistory, minimaxNative, minimaxRoots } from './minimax';
 import { recordedUsage, sessionUsage, sumTokens } from '../usage';
+
+function buffRoots(free: boolean) {
+  const env = sourceEnv(), root = free && env.FREEBUFF_DATA_DIR || env.CODEBUFF_DATA_DIR;
+  return root ? [root] : ['manicode', 'manicode-dev', 'manicode-staging'].map(p => configPath(p));
+}
 
 interface FileHarness {
   id: string;
@@ -34,11 +40,11 @@ function claudeStyleHistory(path: string, files: Map<string, string>) {
   return history;
 }
 const piSources: FileHarness[] = [
-  { id: 'prime-agent', name: 'Prime Agent', roots: () => [process.env.PRIME_AGENT_SESSION_DIR || process.env.PRIME_AGENT_CODING_AGENT_SESSION_DIR || envHome('PRIME_AGENT_CODING_AGENT_DIR', '.prime/agent', 'sessions'), envHome('PRIME_AGENT_CODING_AGENT_DIR', '.prime/agent', 'session-artifacts')] },
+  { id: 'prime-agent', name: 'Prime Agent', roots: () => [sourceEnv().PRIME_AGENT_SESSION_DIR || sourceEnv().PRIME_AGENT_CODING_AGENT_SESSION_DIR || envHome('PRIME_AGENT_CODING_AGENT_DIR', '.prime/agent', 'sessions'), envHome('PRIME_AGENT_CODING_AGENT_DIR', '.prime/agent', 'session-artifacts')] },
   { id: 'omp', name: 'Oh My Pi', roots: () => [envHome('PI_CODING_AGENT_DIR_OMP', '.omp/agent', 'sessions')] },
   { id: 'senpi', name: 'Senpi / OmO Native', roots: () => [envHome('SENPI_CODING_AGENT_DIR', '.senpi/agent', 'sessions'), homePath('.omo/agent/sessions'), ...omoChildRoots()] },
-  { id: 'kimchi', name: 'Kimchi', roots: () => [join(process.env.KIMCHI_CODING_AGENT_DIR || configPath('kimchi/harness'), 'sessions')] },
-  { id: 'gajae', name: 'Gajae-Code', roots: () => [join(process.env.GJC_CODING_AGENT_DIR || (process.env.GJC_CONFIG_DIR || process.env.PI_CONFIG_DIR ? join(process.env.GJC_CONFIG_DIR || process.env.PI_CONFIG_DIR!, 'agent') : homePath('.gjc/agent')), 'sessions'), dataPath('gjc/sessions')] },
+  { id: 'kimchi', name: 'Kimchi', roots: () => [join(sourceEnv().KIMCHI_CODING_AGENT_DIR || configPath('kimchi/harness'), 'sessions')] },
+  { id: 'gajae', name: 'Gajae-Code', roots: () => [join(sourceEnv().GJC_CODING_AGENT_DIR || (sourceEnv().GJC_CONFIG_DIR || sourceEnv().PI_CONFIG_DIR ? join(sourceEnv().GJC_CONFIG_DIR || sourceEnv().PI_CONFIG_DIR!, 'agent') : homePath('.gjc/agent')), 'sessions'), dataPath('gjc/sessions')] },
 ].map(s => ({ ...s, parse: piParse }));
 
 /** OmO sub-agent runs: `~/.omo/agent/projects/<project>-<hash>/senpi-task/children` and `~/.omo/memory/agents/<agent>/runtime/transcripts`. */
@@ -116,8 +122,8 @@ const definitions: FileHarness[] = [
   { id: 'openclaw', name: 'OpenClaw', roots: openclawRoots, match: p => /(?:^|\/)sessions\/.*\.jsonl(?:\.[\w.-]+)?$/.test(p) || /session-sqlite-import-archive\/.*\.jsonl\./.test(p), parse: piParse },
   { id: 'amp', name: 'Amp', roots: () => [dataPath('amp/threads'), tokscalePath('amp-cache/threads')], match: p => p.endsWith('.json'), parse: ampHistory },
   { id: 'droid', name: 'Factory Droid', roots: () => [envHome('FACTORY_HOME', '.factory', 'sessions')] },
-  { id: 'codebuff', name: 'Codebuff', roots: () => process.env.CODEBUFF_DATA_DIR ? [process.env.CODEBUFF_DATA_DIR] : ['manicode', 'manicode-dev', 'manicode-staging'].map(p => configPath(p)), match: p => p.endsWith('/chat-messages.json'), parse: (p, f) => codebuffHistory(p, f, false) },
-  { id: 'freebuff', name: 'Freebuff', roots: () => process.env.FREEBUFF_DATA_DIR ? [process.env.FREEBUFF_DATA_DIR] : process.env.CODEBUFF_DATA_DIR ? [process.env.CODEBUFF_DATA_DIR] : ['manicode', 'manicode-dev', 'manicode-staging'].map(p => configPath(p)), match: p => p.endsWith('/chat-messages.json'), parse: (p, f) => codebuffHistory(p, f, true) },
+  { id: 'codebuff', name: 'Codebuff', roots: () => buffRoots(false), match: p => p.endsWith('/chat-messages.json'), parse: (p, f) => codebuffHistory(p, f, false) },
+  { id: 'freebuff', name: 'Freebuff', roots: () => buffRoots(true), match: p => p.endsWith('/chat-messages.json'), parse: (p, f) => codebuffHistory(p, f, true) },
   { id: 'kimi', name: 'Kimi CLI / Code', roots: () => [envHome('KIMI_HOME', '.kimi', 'sessions'), envHome('KIMI_CODE_HOME', '.kimi-code', 'sessions')], match: p => p.endsWith('/context.jsonl'), extras: p => [join(dirname(p), 'wire.jsonl')], parse: kimiHistory },
   { id: 'grok', name: 'Grok Build', roots: () => [envHome('GROK_HOME', '.grok', 'sessions')], match: p => p.endsWith('/updates.jsonl'), parse: (p, f) => acpHistory(p, f.get(p)!) },
   { id: 'jcode', name: 'Jcode', roots: () => [envHome('JCODE_HOME', '.jcode', 'sessions')], match: p => /(?:^|\/)session_[^/]+\.json$/.test(p), extras: p => [p.replace(/\.json$/, '.journal.jsonl')], parse: jcodeHistory },

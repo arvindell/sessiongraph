@@ -1,16 +1,15 @@
 import { stat } from 'node:fs/promises';
-import { homedir } from 'node:os';
 import { join, sep } from 'node:path';
 import { addText, blankMessage, blankSession, digest, identity, project, toolText } from './common';
 import { readJSONL, transcriptFiles } from './jsonl';
 import type { Candidate, SessionAdapter } from './types';
 import { blockEvents, eventFor, eventText, userBlockEvents } from '../events';
-import { sourcePath } from '../source-paths';
+import { sourceEnv, sourceHome, sourcePath } from '../source-paths';
 import { executionFields } from '../commit-extraction';
 import { messageMetadata, openAIUsage } from '../usage';
 import { recordedAttachments } from './attachments';
 
-const root = () => sourcePath('codex') || process.env.CODEX_HOME || join(homedir(), '.codex');
+const root = () => sourcePath('codex') || sourceEnv().CODEX_HOME || join(sourceHome(), '.codex');
 const revision = async (path: string) => { const s = await stat(path); return digest([11, s.mtimeMs, s.size]); };
 function changedPaths(value: unknown): string[] {
   if (!value || typeof value !== 'object') return [];

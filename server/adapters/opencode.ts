@@ -12,7 +12,7 @@ import { messageMetadata, openCodeUsage, sessionUsage, tokenCount } from '../usa
 import { recordedAttachments } from './attachments';
 import { todoInput } from '../todos';
 import { dataPath } from './harness-paths';
-import { sourcePath } from '../source-paths';
+import { sourceEnv, sourcePath } from '../source-paths';
 import { columns, historyRows, optionalJSON, sqliteJSON } from './sqlite-histories';
 import { hasTable, sqliteRevision, withLargeSqliteSnapshot } from './sqlite-snapshot';
 import { object, text, time, type Raw } from './local-files';
@@ -42,7 +42,7 @@ const sessionFields = ['id', 'project_id', 'parent_id', 'fork_session_id', 'dire
 
 /** OpenCode uses XDG data paths on every OS, including macOS and Windows. */
 export async function openCodeDatabases(): Promise<string[]> {
-  const override = sourcePath('opencode') || process.env.SESSIONGRAPH_OPENCODE_HISTORY_DIR || process.env.OPENCODE_DB;
+  const override = sourcePath('opencode') || sourceEnv().SESSIONGRAPH_OPENCODE_HISTORY_DIR || sourceEnv().OPENCODE_DB;
   const root = override || dataPath('opencode');
   try {
     const info = await lstat(root);

@@ -1,0 +1,51 @@
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test, { type TestContext } from 'node:test';
+import { codexAdapter } from '../server/adapters/codex';
+import { LibraryService } from '../server/library-service';
+import { SessionGraphStore } from '../server/store';
+
+const prompt = (text: string, id?: string) => ({ type: 'response_item', payload: {
+  type: 'message', role: 'user', id, content: [{ type: 'input_text', text }],
+} });
+const transcript = (cwd: string, ...rows: unknown[]) =>
+  [{ type: 'session_meta', payload: { id: 'one', cwd } }, ...rows].map(r => JSON.stringify(r) + '\n').join('');
+async function fixture(t: TestContext) {
+  const dir = await mkdtemp(join(tmpdir(), 'sg-rollouts-'));
+  const open = () => new LibraryService(new SessionGraphStore(join(dir, 'sessiongraph.sqlite')), [codexAdapter]);
+  const library = open();
+  t.after(async () => {
+    library.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  async function rollout(home: string, ...rows: unknown[]) {
+    await mkdir(join(home, 'sessions'), { recursive: true });
+    const file = join(home, 'sessions', 'rollout.jsonl');
+    await writeFile(file, transcript(home, ...rows));
+    return file;
+  }
+  return { dir, library, store: library.store, open, rollout };
+}
+
+test('a worker inherits the approved history location without inheriting shell credentials', async t => {
+  const { dir, library, open, rollout } = await fixture(t);
+  const before = process.env.CODEX_HOME;
+  t.after(() => { if (before === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = before; });
+  const approved = join(dir, 'approved'), other = join(dir, 'unrelated');
+  await rollout(approved, prompt('approved'));
+  await rollout(other, prompt('unrelated'));
+  process.env.CODEX_HOME = approved;
+  await library.setupSources(['codex'], { autoImport: true });
+  process.env.CODEX_HOME = other;
+  const worker = open();
+  try {
+    worker.importer.automatic(['codex']);
+    await worker.importer.settled();
+    assert.equal(worker.store.getSession('codex:one')?.directory, approved);
+    assert.doesNotMatch(JSON.stringify(worker.store.setting('sourceRoots')), /TOKEN|SECRET|PASSWORD/);
+    await worker.setupSources(['codex'], { defaultPath: true });
+    assert.equal((await worker.importer.adapters[0].discover()).sessions[0].session.directory, other);
+  } finally { worker.close(); }
+});

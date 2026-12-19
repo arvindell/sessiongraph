@@ -1,3 +1,4 @@
+import { sourceEnv } from '../source-paths';
 import { readdirSync, realpathSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { json, jsonLines, object, text, time, type LocalHistory, type Raw } from './local-files';
@@ -17,7 +18,7 @@ const bases = ['.minimax', '.mavis'];
 
 /** An explicit data directory is the only store, as it is for MiniMax Code itself. */
 export function minimaxRoots() {
-  const override = process.env.MINIMAX_DATA_DIR?.trim() || process.env.MAVIS_DATA_DIR?.trim();
+  const override = sourceEnv().MINIMAX_DATA_DIR?.trim() || sourceEnv().MAVIS_DATA_DIR?.trim();
   let dirs = override ? [override] : bases.map(b => homePath(b));
   if (!override) {
     // A selected profile appends `-<profile>`; the desktop app and each profile can write to a different store.

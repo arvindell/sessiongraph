@@ -28,7 +28,7 @@ export function library() {
   if (runtime.sessionGraphRuntime?.importer.status.running && runtime.sessionGraphRuntime.generation !== generation) {
     // HMR can fix an adapter while a long import is in progress. Keep the job
     // and connection, but replace the methods it calls for subsequent pages.
-    for (const live of runtime.sessionGraphRuntime.importer.adapters) { const updated = adapters.find((adapter) => adapter.id === live.id); if (updated) Object.assign(live, withSourcePaths(updated, () => runtime.sessionGraphRuntime!.store.setting<Record<string, string>>('sourcePaths') || {})); }
+    for (const live of runtime.sessionGraphRuntime.importer.adapters) { const updated = adapters.find((adapter) => adapter.id === live.id); if (updated) Object.assign(live, withSourcePaths(updated, runtime.sessionGraphRuntime.store)); }
   }
   if (runtime.sessionGraphRuntime && runtime.sessionGraphRuntime.generation !== generation && !runtime.sessionGraphRuntime.importer.status.running) { runtime.sessionGraphRuntime.background?.close(); runtime.sessionGraphRuntime.semantic?.close(); runtime.sessionGraphRuntime.history?.close(); runtime.sessionGraphRuntime.store.close(); runtime.sessionGraphRuntime = undefined; }
   if (!runtime.sessionGraphRuntime) { const store = new SessionGraphStore(); runtime.sessionGraphRuntime = { store, importer: new Importer(store, adapters), generation }; }

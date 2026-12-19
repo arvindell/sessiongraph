@@ -80,7 +80,7 @@ export class BackgroundSync {
     if (!this.claim(now)) { this.cloud.stop(); this.selection = undefined; return; }
     if (activeLease(store, 'foregroundSync')) { this.cloud.stop(); return; }
     if (importer.status.running) return;
-    const key = JSON.stringify([selected, store.setting('sourcePaths')]);
+    const key = JSON.stringify([selected, store.setting('sourcePaths'), store.setting('sourceRoots')]);
     const full = this.selection !== key || now >= this.fullAt;
     if (full || now >= this.streamAt) {
       const markers = new Map<string, string>(), streaming = new Set<string>();

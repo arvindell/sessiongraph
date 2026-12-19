@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import type { Dirent } from 'node:fs';
 import { lstat, opendir, readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { sourcePath } from '../source-paths';
+import { sourceEnv, sourceHome, sourcePath } from '../source-paths';
 import { isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { blankSession, digest, identity, project } from './common';
@@ -17,9 +17,9 @@ const validID = (id: string) => /^[a-z\d][\w-]{0,159}$/i.test(id);
 const cwd = (value: unknown): string => typeof value === 'string' && isAbsolute(value) && !/[\x00-\x1f\x7f]/.test(value) ? value : '';
 const slug = (path: string) => path.replace(/\\/g, '/').replace(/^([A-Z]):/i, (_, drive: string) => drive.toLowerCase()).replace(/^\/+|\/+$/g, '').replace(/[/:]+/g, '-');
 const hashCwd = (path: string) => createHash('md5').update(path).digest('hex');
-const userData = () => process.platform === 'darwin' ? join(homedir(), 'Library/Application Support/Cursor')
-  : process.platform === 'win32' ? join(process.env.APPDATA || join(homedir(), 'AppData/Roaming'), 'Cursor')
-  : join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'Cursor');
+const userData = () => process.platform === 'darwin' ? join(sourceHome(), 'Library/Application Support/Cursor')
+  : process.platform === 'win32' ? join(sourceEnv().APPDATA || join(sourceHome(), 'AppData/Roaming'), 'Cursor')
+  : join(sourceEnv().XDG_CONFIG_HOME || join(sourceHome(), '.config'), 'Cursor');
 
 async function fileStats(path: string) {
   try { const s = await lstat(path); if (s.isSymbolicLink()) throw new Error('Cursor history symlinks are not followed.'); return s.isFile() ? s : undefined; }
@@ -68,8 +68,8 @@ async function workspacePaths(root: string, warnings: string[]) {
 }
 
 export function createCursorAdapter(options: { home?: string; userData?: string } = {}): SessionAdapter {
-  const root = () => options.home || sourcePath('cursor') || process.env.SESSIONGRAPH_CURSOR_HOME || process.env.SESSION_ATLAS_CURSOR_HOME || join(homedir(), '.cursor');
-  const editor = () => options.userData || process.env.SESSIONGRAPH_CURSOR_USER_DATA_DIR || process.env.SESSION_ATLAS_CURSOR_USER_DATA_DIR || userData();
+  const root = () => options.home || sourcePath('cursor') || sourceEnv().SESSIONGRAPH_CURSOR_HOME || sourceEnv().SESSION_ATLAS_CURSOR_HOME || join(sourceHome(), '.cursor');
+  const editor = () => options.userData || sourceEnv().SESSIONGRAPH_CURSOR_USER_DATA_DIR || sourceEnv().SESSION_ATLAS_CURSOR_USER_DATA_DIR || userData();
   return {
     id: 'cursor', name: 'Cursor', description: 'Local IDE, Composer, and CLI sessions',
     capabilities: { history: true, forks: false, children: true, files: false },

@@ -1,10 +1,9 @@
-import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { eventFor, eventText } from '../events';
 import { json, localFileAdapter, object, text, time } from './local-files';
 import { conversationMessage, successfulEdits } from './local-messages';
 import { sumRecordedTokens } from '../../src/playback-tokens';
-import { sourcePath } from '../source-paths';
+import { sourceEnv, sourceHome, sourcePath } from '../source-paths';
 import { recordedCost, recordedUsage, sessionUsage, sumTokens, sumUsage, tokenCount } from '../usage';
 import { todoInput } from '../todos';
 
@@ -30,16 +29,16 @@ function taskUsage(value: unknown, source: string) {
 }
 
 function editorTaskRoots(extension: string) {
-  const home = homedir();
-  const base = process.platform === 'darwin' ? join(home, 'Library', 'Application Support') : process.platform === 'win32' ? process.env.APPDATA || join(home, 'AppData', 'Roaming') : process.env.XDG_CONFIG_HOME || join(home, '.config');
+  const home = sourceHome();
+  const base = process.platform === 'darwin' ? join(home, 'Library', 'Application Support') : process.platform === 'win32' ? sourceEnv().APPDATA || join(home, 'AppData', 'Roaming') : sourceEnv().XDG_CONFIG_HOME || join(home, '.config');
   return ['Code', 'Code - Insiders', 'VSCodium', 'Cursor', 'Windsurf'].map(app => join(base, app, 'User', 'globalStorage', extension, 'tasks'))
     .concat(['.vscode-server', '.vscode-server-insiders'].map(app => join(home, app, 'data', 'User', 'globalStorage', extension, 'tasks')));
 }
 
 function taskAdapter(id: string, name: string, extension: string, env: string) {
-  const home = () => sourcePath(id) || process.env[env];
+  const home = () => sourcePath(id) || sourceEnv()[env];
   const roots = () => home() ? [join(home()!, 'tasks'), ...(id === 'cline' ? [join(home()!, 'data', 'sessions')] : [])]
-    : [...editorTaskRoots(extension), ...(id === 'cline' ? [process.env.CLINE_SESSION_DATA_DIR || join(process.env.CLINE_DATA_DIR || join(process.env.CLINE_DIR || join(homedir(), '.cline'), 'data'), 'sessions')] : [])];
+    : [...editorTaskRoots(extension), ...(id === 'cline' ? [sourceEnv().CLINE_SESSION_DATA_DIR || join(sourceEnv().CLINE_DATA_DIR || join(sourceEnv().CLINE_DIR || join(sourceHome(), '.cline'), 'data'), 'sessions')] : [])];
   return localFileAdapter({
     id, name, description: id === 'kilo-code' ? 'VS Code extension task histories · choose Kilo CLI separately' : id === 'cline' ? 'Local extension tasks and CLI/SDK message snapshots' : 'Local VS Code extension task histories',
     capabilities: { history: true, forks: id === 'cline', children: true, files: true }, roots,
@@ -88,7 +87,7 @@ export const kiloAdapter = taskAdapter('kilo-code', 'Kilo Code', 'kilocode.kilo-
 export const continueAdapter = localFileAdapter({
   id: 'continue', name: 'Continue', description: 'Local IDE and CLI session JSON · recorded conversation and tool history',
   capabilities: { history: true, forks: false, children: false, files: false },
-  roots: () => [join(sourcePath('continue') || process.env.SESSIONGRAPH_CONTINUE_HOME || process.env.CONTINUE_GLOBAL_DIR || join(homedir(), '.continue'), 'sessions')],
+  roots: () => [join(sourcePath('continue') || sourceEnv().SESSIONGRAPH_CONTINUE_HOME || sourceEnv().CONTINUE_GLOBAL_DIR || join(sourceHome(), '.continue'), 'sessions')],
   match: path => /^[^/]+\.json$/.test(path) && path !== 'sessions.json',
   extras: path => [join(dirname(path), 'sessions.json')],
   revisionExtras: false,

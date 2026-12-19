@@ -2,7 +2,7 @@ import { setImmediate as yieldToIO } from 'node:timers/promises';
 import type { ImportStatus, SourceStatus } from '@sessiongraph/core/types';
 import type { Candidate, SessionAdapter } from './adapters/types';
 import { SessionGraphStore } from './store';
-import { withSourcePaths } from './source-paths';
+import { pinSourceRoots, withSourcePaths } from './source-paths';
 import { LibraryError } from './library-query';
 import { storageFailure } from './local-errors';
 
@@ -13,7 +13,7 @@ export class Importer {
   private job?: Promise<void>;
   readonly adapters: SessionAdapter[];
   constructor(readonly store: SessionGraphStore, adapters: SessionAdapter[]) {
-    this.adapters = adapters.map(adapter => withSourcePaths(adapter, () => this.store.setting<Record<string, string>>('sourcePaths') || {}));
+    this.adapters = adapters.map(adapter => withSourcePaths(adapter, store));
   }
   async sources(ids?: string[]): Promise<SourceStatus[]> {
     return Promise.all(this.adapters.filter(adapter => !ids || ids.includes(adapter.id)).map(async (adapter) => ({ id: adapter.id, name: adapter.name, description: adapter.description, capabilities: adapter.capabilities, available: await adapter.detect().catch(() => false), selected: this.store.selected().includes(adapter.id), ...this.store.sourceInfo(adapter.id) })));
@@ -34,7 +34,9 @@ export class Importer {
       ids = this.store.selected().filter(id => !ids || ids.includes(id));
       if (!this.store.autoImportEnabled() || !ids.length) { this.store.releaseImport(); return this.status; }
     } else if (ids && save) {
-      this.store.setting('selected', [...new Set(ids)]);
+      const selected = [...new Set(ids)];
+      pinSourceRoots(this.store, selected, this.store.selected().filter(id => !selected.includes(id)));
+      this.store.setting('selected', selected);
     }
     const started = performance.now();
     this.status = { running: true, discovered: 0, imported: 0, unchanged: 0, failed: 0, errors: [], warnings: [], timings: { totalMs: 0, sources: {} } };

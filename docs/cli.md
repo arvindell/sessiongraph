@@ -225,8 +225,10 @@ ssg sources remove codex
 
 ### Custom paths
 
-`--path` saves a history location for one source. `--default-path` restores
-environment/default discovery. A path can be saved before it becomes available.
+Setup remembers the source's history directories, including shell overrides such
+as `CODEX_HOME`, so the login worker reads the same locations. Use `--default-path`
+to pick up the current environment and defaults again. `--path` saves an explicit
+location for one source, even before it becomes available.
 
 | Source | Expected location |
 | --- | --- |

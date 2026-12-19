@@ -7,6 +7,7 @@ import { createHash as hash } from 'node:crypto';
 import type { ContentPage } from '../src/search/types';
 import type { Candidate, ImportedAttachment, ImportedMessage } from './adapters/types';
 import { databasePath } from './config';
+import { pinSourceRoots } from './source-paths';
 import { activitySQL, isUserMessage, messageTime } from './activity';
 import { EVENT_SCHEMA, MESSAGE_TIME_INDEX, writeEvents, readEvents, readEventMarkers } from './event-store';
 import { normalizePreferences, type Preferences } from '@sessiongraph/core/preferences';
@@ -259,6 +260,7 @@ export class SessionGraphStore {
       projects: Number(this.db.prepare(`SELECT COUNT(*) AS n FROM projects WHERE ${orphanProjects}`).get(ids, ids)!.n),
     };
     if (!dryRun) {
+      pinSourceRoots(this, [], sources);
       this.setting('selected', this.selected().filter(source => !sources.includes(source)));
       this.setting('sourcePaths', Object.fromEntries(Object.entries(this.setting<Record<string, string>>('sourcePaths') || {}).filter(([source]) => !sources.includes(source))));
       // Foreign keys cascade to messages, events, coverage, commits, PRs, derived facts and embeddings;

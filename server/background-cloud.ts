@@ -7,6 +7,7 @@ import { MODEL_KEY } from './semantic/model';
 import { semanticVersion } from './semantic/text';
 import type { SessionGraphStore } from './store';
 import { activeLease } from './sync-lease';
+import { pinSourceRoots } from './source-paths';
 import { changeConnections, clearWorkspace, connections, credential, destination, legacy, progressKey, readToken,
   workspace, workspaceList, type Configuration } from './cloud-workspaces';
 
@@ -92,7 +93,7 @@ export async function configureCloud(store: SessionGraphStore, sources: string[]
       const entry = list.find(w => w.id === target.id)!;
       entry.auto = next ?? undefined;
       entry.manual = undefined;
-      if (next) store.setting('autoImport', true);
+      if (next) { pinSourceRoots(store, next.sources); store.setting('autoImport', true); }
       clearWorkspace(store, target.id);
     });
     return backgroundStatus(store, target.slug);
@@ -107,7 +108,7 @@ export async function configureCloud(store: SessionGraphStore, sources: string[]
       store.setting('cloudGeneration', randomUUID());
       store.setting('cloudAuto', next);
       store.setting('cloudProgress', {});
-      if (next) store.setting('autoImport', true);
+      if (next) { pinSourceRoots(store, next.sources); store.setting('autoImport', true); }
       store.db.exec('DELETE FROM cloud_checkpoints; COMMIT');
     } catch (error) { store.db.exec('ROLLBACK'); throw error; }
   } catch (error) {

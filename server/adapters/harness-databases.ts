@@ -7,7 +7,7 @@ import { existingDatabases, optionalJSON, rows, sqliteHistoryAdapter, sqliteJSON
 import { hasTable } from './sqlite-snapshot';
 import { appPath, dataPath, envHome, harnessRoots, homePath } from './harness-paths';
 import { openclawRoots } from './harness-files';
-import { sourcePath } from '../source-paths';
+import { sourceEnv, sourcePath } from '../source-paths';
 import { anthropicUsage, messageMetadata, recordedCost, recordedUsage, sessionUsage, sumTokens, sumUsage } from '../usage';
 
 // Hermes encodes structured content with a reserved marker. Ordinary strings,
@@ -30,7 +30,7 @@ function usageJSON(value: unknown): Raw {
 }
 function dbPaths(id: string, defaults: () => string[], match: (path: string) => boolean) {
   return async () => {
-    const override = sourcePath(id) || process.env[`SESSIONGRAPH_${id.replace(/-/g, '_').toUpperCase()}_HISTORY_DIR`];
+    const override = sourcePath(id) || sourceEnv()[`SESSIONGRAPH_${id.replace(/-/g, '_').toUpperCase()}_HISTORY_DIR`];
     return override ? (await historyFiles([override], match)).files : existingDatabases(defaults());
   };
 }
@@ -74,7 +74,10 @@ const hermes: DatabaseHarness = {
 };
 
 const goose: DatabaseHarness = {
-  id: 'goose', name: 'Goose', paths: dbPaths('goose', () => process.env.GOOSE_PATH_ROOT && isAbsolute(process.env.GOOSE_PATH_ROOT) ? [join(process.env.GOOSE_PATH_ROOT, 'data/sessions/sessions.db')] : [dataPath('goose/sessions/sessions.db'), dataPath('Block/goose/sessions/sessions.db'), appPath('goose/sessions/sessions.db'), appPath('Block/goose/sessions/sessions.db'), appPath('Block/goose/data/sessions/sessions.db')], p => p.endsWith('sessions.db')),
+  id: 'goose', name: 'Goose', paths: dbPaths('goose', () => {
+    const root = sourceEnv().GOOSE_PATH_ROOT;
+    return root && isAbsolute(root) ? [join(root, 'data/sessions/sessions.db')] : [dataPath('goose/sessions/sessions.db'), dataPath('Block/goose/sessions/sessions.db'), appPath('goose/sessions/sessions.db'), appPath('Block/goose/sessions/sessions.db'), appPath('Block/goose/data/sessions/sessions.db')];
+  }, p => p.endsWith('sessions.db')),
   table: 'sessions', key: 'id', fields: ['id', 'name', 'description', 'working_dir', 'created_at', 'updated_at', 'model_config_json', 'provider_name', 'session_type', 'parent_session_id', 'archived_at',
     'total_tokens', 'input_tokens', 'output_tokens', 'accumulated_total_tokens', 'accumulated_input_tokens', 'accumulated_output_tokens'],
   parse(db, r) {
@@ -137,7 +140,7 @@ function forkStore(id: string, name: string, defaultPath: () => string, desktop?
 }
 
 const zed: DatabaseHarness = {
-  id: 'zed', name: 'Zed Agent', paths: dbPaths('zed', () => [process.platform === 'darwin' ? appPath('Zed/threads/threads.db') : process.platform === 'win32' ? join(process.env.LOCALAPPDATA || homePath('AppData/Local'), 'Zed/threads/threads.db') : dataPath('zed/threads/threads.db')], p => p.endsWith('threads.db')),
+  id: 'zed', name: 'Zed Agent', paths: dbPaths('zed', () => [process.platform === 'darwin' ? appPath('Zed/threads/threads.db') : process.platform === 'win32' ? join(sourceEnv().LOCALAPPDATA || homePath('AppData/Local'), 'Zed/threads/threads.db') : dataPath('zed/threads/threads.db')], p => p.endsWith('threads.db')),
   table: 'threads', key: 'id', fields: ['id', 'summary', 'created_at', 'updated_at', 'data_type', 'data', 'folder_paths'],
   parse(db, r) {
     if (!['json', 'zstd'].includes(r.data_type)) throw new Error('Unsupported Zed encoding.');
@@ -176,9 +179,9 @@ const crushDirectories = new Map<string, string>();
 const crush: DatabaseHarness = {
   id: 'crush', name: 'Crush', table: 'sessions', key: 'id', fields: ['id', 'title', 'created_at', 'updated_at', 'cost'],
   paths: async () => {
-    const override = sourcePath('crush') || process.env.SESSIONGRAPH_CRUSH_HISTORY_DIR;
+    const override = sourcePath('crush') || sourceEnv().SESSIONGRAPH_CRUSH_HISTORY_DIR;
     if (override) return (await historyFiles([override], p => p.endsWith('crush.db'))).files;
-    const registry = join(process.env.CRUSH_GLOBAL_DATA || dataPath('crush'), 'projects.json');
+    const registry = join(sourceEnv().CRUSH_GLOBAL_DATA || dataPath('crush'), 'projects.json');
     try {
       const stat = await lstat(registry); if (!stat.isFile() || stat.size > 2_000_000) throw new Error('Unsupported Crush registry.');
       const raw = JSON.parse(await readFile(registry, 'utf8'));

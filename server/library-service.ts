@@ -8,7 +8,7 @@ import { makeGraph, sessionEnd } from '@sessiongraph/core/layout';
 import { SessionGraphStore } from './store';
 import { Importer } from './importer';
 import type { SessionAdapter } from './adapters/types';
-import { sourcePathHint } from './source-paths';
+import { pinSourceRoots, sourcePathHint } from './source-paths';
 import { fingerprint, invalid, LibraryError, localPath, page, pagination, relationshipOf, type PageOptions, type SessionFilters } from './library-query';
 import { LibraryCatalog } from './library-catalog';
 import { summarize } from './library-stats';
@@ -99,6 +99,7 @@ export class LibraryService {
       const paths = this.store.setting<Record<string, string>>('sourcePaths') || {};
       if (path === null) delete paths[id];
       else paths[id] = localPath(path);
+      pinSourceRoots(this.store, [id], [id]);
       this.store.setting('sourcePaths', paths);
     });
   }
@@ -115,6 +116,7 @@ export class LibraryService {
     this.validateSources(ids);
     return this.configure(() => {
       assertConnected?.();
+      pinSourceRoots(this.store, ids);
       this.store.setting('selected', ids);
       this.store.setting('autoImport', autoImport);
     });
@@ -134,6 +136,7 @@ export class LibraryService {
       const paths = this.store.setting<Record<string, string>>('sourcePaths') || {};
       if (options.path !== undefined) paths[ids[0]] = localPath(options.path);
       if (options.defaultPath) delete paths[ids[0]];
+      pinSourceRoots(this.store, ids, options.defaultPath ? ids : []);
       this.store.setting('sourcePaths', paths);
       if (options.autoImport !== undefined) this.store.setting('autoImport', options.autoImport);
     });
@@ -143,6 +146,7 @@ export class LibraryService {
     if (all === !!ids.length) invalid('Choose source IDs or --all.');
     return this.configure(() => {
       const removed = all ? this.importer.adapters.map(a => a.id) : ids;
+      pinSourceRoots(this.store, [], removed);
       this.store.setting('selected', this.store.selected().filter(id => !removed.includes(id)));
       const paths = this.store.setting<Record<string, string>>('sourcePaths') || {};
       for (const id of removed) delete paths[id];

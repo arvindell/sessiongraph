@@ -7,6 +7,7 @@ import { invalid, LibraryError, localPath } from './library-query';
 import type { LibraryService } from './library-service';
 import type { SessionGraphStore } from './store';
 import { activeLease, foreground } from './sync-lease';
+import { pinSourceRoots } from './source-paths';
 import { choose, chooseSources, setupPlan, type Ask, type SyncOptions } from './sync-setup';
 import type { ManageWorker } from './sync-worker';
 
@@ -190,7 +191,10 @@ export async function runSync(library: LibraryService, options: SyncOptions, io:
           if (!entry || entry.key !== target.key) invalid('Workspace changed. Try again.');
           entry.auto = automatic ? config : undefined;
           entry.manual = automatic ? undefined : config;
-          if (entry.auto) store.setting('autoImport', true);
+          if (entry.auto) {
+            pinSourceRoots(store, entry.auto.sources);
+            store.setting('autoImport', true);
+          }
           store.setting(progressKey(entry.id), {});
           targets[0] = entry;
         });
