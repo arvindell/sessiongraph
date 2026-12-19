@@ -64,9 +64,10 @@ export function createClaudeLocationScanner(options: ScanOptions) {
   let visited = new Set<string>(), skipped = new Set<string>(), initialized = false, finishedAt: number | undefined;
   let last: ClaudeLocations | undefined, lastAt = -Infinity, job: Promise<ClaudeLocations> | undefined;
   const sliceMs = options.sliceMs ?? 2_000;
+  const expired = (at: number) => finishedAt !== undefined && at - finishedAt >= (options.refreshMs ?? 300_000);
   async function scan(found: string[]): Promise<ClaudeLocations> {
     const started = now();
-    const restart = !initialized || finishedAt !== undefined && started - finishedAt >= (options.refreshMs ?? 300_000);
+    const restart = !initialized || expired(started);
     if (restart) skipped = new Set();
     // Revalidate known locations first, so even a slow volume cannot delay
     // imports from homes already found on earlier passes.
@@ -127,10 +128,13 @@ export function createClaudeLocationScanner(options: ScanOptions) {
   }
   /** `reuse` answers availability checks from the last slice instead of scanning again. */
   return (reuse = false) => {
-    if (reuse && last) return Promise.resolve(last);
     if (job) return job;
     // Share a slice between detection, discovery, and concurrent libraries.
-    if (last && now() - lastAt < 1_000) return Promise.resolve(last);
+    const at = now();
+    // A positive detection leads to discovery, which refreshes the scan.
+    // A negative detection skips discovery, so it must expire on its own.
+    if (reuse && last?.homes.length) return Promise.resolve(last);
+    if (last && !expired(at) && (reuse || at - lastAt < 1_000)) return Promise.resolve(last);
     // A filesystem call itself can outlast the slice. Return a snapshot at
     // the deadline, but keep just one walk until that call actually settles.
     const found: string[] = [];

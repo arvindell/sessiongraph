@@ -109,6 +109,20 @@ test('a stalled directory cannot hold the import lock or start overlapping Claud
   }
 });
 
+test('detect alone expires an empty scan so a newly available home can be imported', async t => {
+  const root = await fixture(t), home = join(root, 'a', '.claude');
+  let clock = 0, scans = 0;
+  const scan = createClaudeLocationScanner({ roots: async () => { scans++; return [root]; }, preferredHome: () => home, now: () => clock });
+  const adapter = createClaudeAdapter(scan, () => home);
+  assert.equal(await adapter.detect(), false);
+  await mkdir(join(root, 'b', '.claude', 'projects'), { recursive: true });
+  clock = 299_999;
+  assert.equal(await adapter.detect(), false);
+  clock++;
+  assert.equal(await adapter.detect(), true);
+  assert.equal(scans, 2);
+});
+
 test('completed scans restart after five minutes even when sources are checked frequently', async t => {
   const root = await fixture(t), current = join(root, 'alice', '.claude'), added = join(root, 'new-user', '.claude');
   await mkdir(join(current, 'projects'), { recursive: true });
