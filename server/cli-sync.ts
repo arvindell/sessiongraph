@@ -1,6 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { syncCheckpoints, syncProgress } from './background-cloud';
-import { changeProjects } from './cloud-projects';
+import { changeProjects, sameSelection, type ProjectPolicy } from './cloud-projects';
 import { cloudClient, cloudSync } from './cloud-sync';
 import { changeConnections, connections, legacy, progressKey, readToken, workspace, type Connection } from './cloud-workspaces';
 import { invalid, LibraryError, localPath } from './library-query';
@@ -65,7 +65,7 @@ async function refresh(library: LibraryService, ids: string[] | undefined, io: S
   }
 }
 
-async function upload(store: SessionGraphStore, target: Connection, options: SyncOptions, io: SyncIO, token?: string): Promise<Result> {
+async function upload(store: SessionGraphStore, target: Connection, options: SyncOptions, io: SyncIO, token?: string, approved?: ProjectPolicy): Promise<Result> {
   const { slug, id, key } = target, saved = target.auto ?? target.manual;
   const dryRun = !!options['dry-run'], progress = progressKey(id);
   const generation = store.setting('cloudGeneration');
@@ -91,7 +91,7 @@ async function upload(store: SessionGraphStore, target: Connection, options: Syn
       directory: options.directory ? localPath(String(options.directory)) : undefined, session: options.session as string | undefined,
       progress: io.progress, signal: io.signal, current,
       checkpoints: token ? undefined : syncCheckpoints(store, id, key, semantic, current, dryRun ? 'preview' : 'manual'),
-    }, client);
+    }, approved ? { ...client, projects: async () => approved } : client);
     if (!token && !dryRun && current()) store.setting(progress, { syncedAt: Date.now(), blocked: result.blocked });
     return { ...base, ...result };
   } catch (error) {
@@ -161,12 +161,17 @@ export async function runSync(library: LibraryService, options: SyncOptions, io:
   if (setup && !plan) return { ...local, workspaces, cancelled: true };
   const run = async () => {
     let serviceError: string | undefined;
+    let approved: ProjectPolicy | undefined;
     if (generation !== store.setting('cloudGeneration')) invalid('Sync settings changed. Try again.');
     if (target && plan) {
-      const { selection, policy, automatic, config } = plan;
+      const { selection, policy, planned, automatic, config } = plan;
       const client = cloudClient(token ?? readToken(store, target.key), io.signal);
-      if (selection) await changeProjects(client.projects, { version: policy.version, selection });
-      else if ((await client.projects()).version !== policy.version) invalid('Project selection changed. Try again.');
+      const saved = selection ? await changeProjects(client.projects, { version: policy.version, selection }) : policy;
+      approved = config ? await client.projects() : saved;
+      // Use precisely this policy for the first batch. Each remote checkpoint
+      // must still match its version, including during a long backfill.
+      if (approved.version !== saved.version || !sameSelection(planned, saved) || !sameSelection(planned, approved))
+        invalid('Project selection changed. Try again.');
       if (!token) {
         changeConnections(store, generation, entries => {
           const entry = entries.find(w => w.id === target.id);
@@ -182,7 +187,7 @@ export async function runSync(library: LibraryService, options: SyncOptions, io:
       if (!config) return { ...local, workspaces: [{ slug: target.slug, mode: 'off' }], serviceError };
     }
     const transfer = plan ? { ...options, semantic: plan.includeSemantic } : options;
-    for (const entry of targets) workspaces.push(await upload(store, entry, transfer, io, token));
+    for (const entry of targets) workspaces.push(await upload(store, entry, transfer, io, token, approved));
     return { ...local, dryRun, workspaces, serviceError };
   };
   return dryRun ? run() : foreground(store, run);

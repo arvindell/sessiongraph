@@ -134,5 +134,5 @@ export async function setupPlan(store: SessionGraphStore, target: Connection, re
     if (!/^y(es)?$/i.test((await ask!(`\n${summary.join('\n')}\nConfirm for ${target.slug}? [y/N] `)).trim())) return;
   }
   const config: Configuration | undefined = stop ? undefined : { id: target.key, sources, semantic, projects };
-  return { selection, policy, automatic, config, includeSemantic };
+  return { selection, policy, planned, automatic, config, includeSemantic };
 }

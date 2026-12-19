@@ -21,6 +21,11 @@ export function validateProjects(value: ProjectPolicy) {
   return value;
 }
 
+export function sameSelection(a: ProjectPolicy, b: ProjectPolicy) {
+  const ids = new Set(a.ids);
+  return a.mode === b.mode && ids.size === b.ids.length && b.ids.every(id => ids.has(id));
+}
+
 // A native project can be a global bucket spanning unrelated directories.
 // Use Git identity across worktrees, otherwise only an exact saved directory.
 export function projectKey(session: Session) {

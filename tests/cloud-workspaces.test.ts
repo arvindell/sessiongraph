@@ -54,6 +54,29 @@ function history(store: SessionGraphStore, name = 'one', directory = '', source 
   return store.getSession(c.session.id)!;
 }
 
+test('a widened project policy cancels setup before sending session IDs or enabling the worker', async t => {
+  const { open, cli, dir, worker } = await fixture(t);
+  const store = open(), path = join(dir, 'one');
+  t.after(() => store.close());
+  saveGrants(store, undefined, [grant('work')]);
+  store.setting('selected', ['codex']);
+  history(store, 'one', path);
+  history(store, 'two', join(dir, 'two'));
+  const routes: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    routes.push(url.split('/').at(-1)!);
+    const { selection } = JSON.parse(String(init.body));
+    return Response.json(selection
+      ? { version: random(), mode: 'selected', ids: selection.projects.map((p: { id: string }) => p.id) }
+      : { version: random(), mode: 'all', ids: [] });
+  });
+  const result = await cli('sync', '--to', 'work', '--include', path, '--auto', '--yes');
+  assert.match(result.error.message, /selection changed/);
+  assert.deepEqual(routes, ['projects', 'projects', 'projects']);
+  assert.deepEqual(worker, []);
+  assert.equal(connections(store)[0].auto, undefined);
+});
+
 test('one-time uploads recheck source approval after receiving remote checkpoints', async t => {
   const { open, cli } = await fixture(t);
   const store = open(), work = grant('work'), version = random();
