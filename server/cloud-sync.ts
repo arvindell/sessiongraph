@@ -214,16 +214,16 @@ export async function cloudSync(store: SessionGraphStore, options: Selection, tr
   const token = process.env.SESSIONGRAPH_CLOUD_TOKEN;
   if (!transport && !token) return invalid('Set SESSIONGRAPH_CLOUD_TOKEN to a workspace sync token.');
   const remote = transport ?? cloudClient(token!, options.signal);
-  // A local checkpoint skips Git discovery and network checks for previously
-  // acknowledged snapshots. The server still decides whether a write is needed.
-  const acknowledged = new Set<string>();
-  const pendingSessions = checkpoints ? selected.filter(s => {
-    if (!ready(s)) return !background;
-    if (checkpoints.pending(s, describe(s, tools, automatedProviders).revision)) return true;
-    if (dryRun) acknowledged.add(s.id);
-    return dryRun;
-  }) : selected;
-  if (!pendingSessions.length) return result;
+  const pending = (s: Session) => !checkpoints || checkpoints.pending(s, describe(s, tools, automatedProviders).revision);
+  let candidates = selected;
+  if (background) {
+    // A stat of the common config lets the worker reuse unchanged checkout
+    // metadata and skip the network entirely for acknowledged histories.
+    const annotated = await annotateGitCheckouts(selected.filter(ready), { verifyOrigin: true });
+    guard();
+    candidates = annotated.filter(pending);
+  }
+  if (!candidates.length) return result;
   try {
     const projects = await remote.projects();
     if (projects.mode === 'unconfigured') throw cloudError(chooseProjects);
@@ -233,15 +233,15 @@ export async function cloudSync(store: SessionGraphStore, options: Selection, tr
     // Cached Git metadata may predate an origin change or a new nested repo.
     // Background passes can skip cached exclusions, but must recheck every
     // directory that would be allowed before sending even a checkpoint ID.
-    const candidates = background && projects.mode === 'selected'
-      ? await annotateGitCheckouts((await annotateGitCheckouts(pendingSessions)).filter(allowedProject), { fresh: true })
-      : await annotateGitCheckouts(pendingSessions, { fresh: projects.mode === 'selected' });
-    const sessions = summarize(candidates.filter(allowedProject));
-    if (result.selected < pendingSessions.length) result.blocked = pendingSessions.length - result.selected;
-    if (dryRun) {
-      result.unchanged = sessions.filter(s => acknowledged.has(s.id)).length;
-      return result;
+    const total = candidates.length;
+    if (!background || projects.mode === 'selected') {
+      candidates = await annotateGitCheckouts(background ? candidates.filter(allowedProject) : candidates, { fresh: true });
+      guard();
     }
+    const sessions = summarize(candidates.filter(allowedProject));
+    if (result.selected < total) result.blocked = total - result.selected;
+    if (!background && checkpoints) result.unchanged = sessions.filter(s => !pending(s)).length;
+    if (dryRun) return result;
     for (let offset = 0; offset < sessions.length; offset += 100) {
       guard();
       const batch = sessions.slice(offset, offset + 100);
@@ -260,11 +260,11 @@ export async function cloudSync(store: SessionGraphStore, options: Selection, tr
         guard();
         checkpoints.confirmed(confirmed.splice(0));
       }
-      const pending = batch.entries();
+      const queue = batch.entries();
       let failed = false;
       let refresh = false;
       async function worker() {
-        for (const [index, session] of pending) {
+        for (const [index, session] of queue) {
           if (failed || refresh) return;
           guard();
           if (background && !options.semantic && store.setting('importRevision') !== importRevision) {

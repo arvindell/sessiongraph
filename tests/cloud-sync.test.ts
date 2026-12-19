@@ -157,6 +157,14 @@ test('project selection uses exact Git and directory identities before checkpoin
   execFileSync('git', ['-C', resolve(root, 'clone/demo'), 'remote', 'set-url', 'origin', 'git@example.org:personal/demo.git']);
   assert.equal((await cloudSync(store, { ...options, session: 'codex:1' }, transport)).uploaded, 0);
   assert.equal(seen.length, 3, 'a previously approved origin cannot authorize a different repository');
+  const swapped = await cloudSync(store, { ...options, session: 'codex:0' }, {
+    ...transport, async projects() {
+      execFileSync('git', ['-C', resolve(root, 'work/demo'), 'remote', 'set-url', 'origin', 'git@example.org:private/demo.git']);
+      return policy;
+    },
+  });
+  assert.equal(swapped.selected, 0);
+  assert.equal(seen.length, 3, 'recheck the checkout after the policy request before sending IDs');
   await assert.rejects(
     cloudSync(store, options, {
       ...transport,

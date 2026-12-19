@@ -1,12 +1,18 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { basename, isAbsolute } from 'node:path';
+import { stat } from 'node:fs/promises';
+import { basename, isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
 import type { Session } from '@sessiongraph/core/types';
 
 type Checkout = NonNullable<Session['checkout']>;
 const exec = promisify(execFile);
 const cache = new Map<string, { expires: number; value: Promise<Checkout | undefined> }>();
+const origins = new WeakMap<Checkout, { path: string; stamp: string }>();
+async function configStamp(path: string) {
+  const info = await stat(path, { bigint: true }).catch(() => undefined);
+  return info ? `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}` : '';
+}
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)));
 async function git(cwd: string, ...args: string[]) {
   const { stdout } = await exec('git', args, { cwd, env: { ...env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null', GIT_OPTIONAL_LOCKS: '0' }, timeout: 1500, maxBuffer: 8192, windowsHide: true });
@@ -37,18 +43,21 @@ async function inspect(directory: string): Promise<Checkout | undefined> {
   try {
     const [worktree, common, ...extra] = (await git(directory, 'rev-parse', '--path-format=absolute', '--show-toplevel', '--git-common-dir')).split(/\r?\n/);
     if (extra.length || !isAbsolute(worktree) || !isAbsolute(common)) return;
+    const path = join(common, 'config'), stamp = await configStamp(path);
     const origin = await git(worktree, 'config', '--local', '--no-includes', '--get', 'remote.origin.url').catch(() => '');
     const remote = remoteIdentity(origin);
     const key = remote ? `remote:${remote.key}` : `local:${common}`;
-    return {
+    const checkout = {
       worktree, repository: createHash('sha256').update(key).digest('hex'),
       repositoryLabel: remote?.label || (basename(common) === '.git' ? basename(common.slice(0, -5)) : basename(common)),
     };
+    origins.set(checkout, { path, stamp });
+    return checkout;
   } catch { return; }
 }
 
 /** Resolve only saved working directories. Git reads local metadata; it never contacts remotes. */
-export async function annotateGitCheckouts(sessions: Session[], { fresh = false } = {}) {
+export async function annotateGitCheckouts(sessions: Session[], { fresh = false, verifyOrigin = false } = {}) {
   const directories = [...new Set(sessions.map(session => session.directory))].filter(path => isAbsolute(path) && !/^[\\/]{2}/.test(path));
   const results = new Map<string, Checkout>();
   let index = 0;
@@ -56,6 +65,11 @@ export async function annotateGitCheckouts(sessions: Session[], { fresh = false 
     while (index < directories.length) {
       const directory = directories[index++];
       let entry = cache.get(directory);
+      if (verifyOrigin && !fresh && entry) {
+        const checkout = await entry.value;
+        const config = checkout && origins.get(checkout);
+        if (config && config.stamp !== await configStamp(config.path)) entry = undefined;
+      }
       if (fresh || !entry || entry.expires <= Date.now()) {
         cache.delete(directory);
         if (cache.size >= 4096) cache.delete(cache.keys().next().value!);

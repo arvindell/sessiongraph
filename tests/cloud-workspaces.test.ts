@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { mkdtemp, readdir, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -114,6 +115,38 @@ test('logout invalidates remote settings in flight', async t => {
   }), /connection changed/);
   assert.deepEqual(store.selected(), ['codex']);
   assert.equal(store.autoImportEnabled(), false);
+});
+
+test('a Git origin change invalidates preview and automatic acknowledgements without a new message', async t => {
+  const { open, cli, dir } = await fixture(t);
+  const store = open(), version = random();
+  t.after(() => store.close());
+  saveGrants(store, undefined, [grant('work')]);
+  store.setting('selected', ['codex']);
+  const policy = { version, mode: 'all' as const, ids: [] };
+  await configureCloud(store, ['codex'], false, undefined, async () => policy);
+  const git = (...args: string[]) => execFileSync('git', ['-C', dir, ...args]);
+  git('init', '-q');
+  git('remote', 'add', 'origin', 'https://example.org/team/one.git');
+  history(store, 'one', dir);
+  const sent: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    if (init.method === 'PUT') return new Response();
+    if (url.endsWith('/projects')) return Response.json(policy);
+    if (url.endsWith('/check')) return Response.json({ projectVersion: version, revisions: [null] });
+    if (url.endsWith('/start')) {
+      sent.push(JSON.parse(String(init.body)).session.repository);
+      return Response.json({ ticket: 't', uploads: [{ url: 'https://test.s3.us-east-1.amazonaws.com/part', headers: {} }] });
+    }
+    return Response.json({ saved: true });
+  });
+  const watch = async () => { const cloud = new BackgroundCloud(store); cloud.check(); await cloud.idle(); };
+  await watch(); await watch();
+  git('remote', 'set-url', 'origin', 'https://example.org/team/two.git');
+  await watch();
+  assert.deepEqual(sent, ['one', 'two']);
+  git('remote', 'set-url', 'origin', 'https://example.org/team/three.git');
+  assert.equal((await cli('sync', '--dry-run')).data.workspaces[0].unchanged, 0);
 });
 
 test('one-time uploads recheck source approval after receiving remote checkpoints', async t => {
