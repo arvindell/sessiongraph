@@ -82,21 +82,31 @@ function aggregates(db: DatabaseSync, table: string, ids: string[], preferred = 
 function linkedSessions(db: DatabaseSync, ids: string[]) {
   if (!hasTable(db, 'orchestration_v2_projection_provider_threads')) return undefined;
   const links = new Map<string, string[]>();
+  const unreadable = new Map<string, Set<string>>();
   for (const batch of batches(ids)) {
     const placeholders = batch.map(() => '?').join(',');
     for (const row of db.prepare(`SELECT thread_id, provider,
-      CASE WHEN json_valid(payload_json) THEN substr(json_extract(payload_json,'$.nativeThreadRef.nativeId'),1,513) END AS native_id,
+      CASE WHEN json_valid(payload_json) THEN json_type(payload_json)='object' END AS valid,
+      CASE WHEN json_valid(payload_json) THEN CASE WHEN json_type(payload_json,'$.nativeThreadRef.nativeId')='text'
+        THEN substr(json_extract(payload_json,'$.nativeThreadRef.nativeId'),1,513) END END AS native_id,
       CASE WHEN json_valid(payload_json) THEN json_extract(payload_json,'$.nativeThreadRef.strength') END AS strength,
       CASE WHEN json_valid(payload_json) THEN json_extract(payload_json,'$.nativeThreadRef.driver') END AS driver
       FROM orchestration_v2_projection_provider_threads WHERE thread_id IN (${placeholders})`).all(...batch)) {
       const source = providerSource[string(row.provider)];
-      const nativeID = string(row.native_id);
-      if (!source || row.strength !== 'strong' || (row.driver && row.driver !== row.provider) || !nativeID || nativeID.length > 512) continue;
+      if (!source) continue;
       const id = string(row.thread_id);
+      const nativeID = string(row.native_id);
+      if (!row.valid || row.strength === 'strong' && (!nativeID || nativeID.length > 512)) {
+        const missing = unreadable.get(id) ?? new Set<string>();
+        missing.add(source);
+        unreadable.set(id, missing);
+        continue;
+      }
+      if (row.strength !== 'strong' || (row.driver && row.driver !== row.provider)) continue;
       links.set(id, [...new Set([...(links.get(id) || []), identity(source, nativeID)])]);
     }
   }
-  return links;
+  return { links, unreadable };
 }
 
 function pullRequests(db: DatabaseSync) {
@@ -139,9 +149,10 @@ function discoverV2(db: DatabaseSync, path: string, databaseRevision: string) {
   // large payload rows) also catch inserts and deletions.
   const counts = aggregates(db, 'orchestration_v2_projection_messages', ids, 'created_at');
   const items = aggregates(db, 'orchestration_v2_projection_turn_items', ids, 'ordinal');
-  const links = linkedSessions(db, ids);
+  const providers = linkedSessions(db, ids);
   const sessions: Candidate[] = [], projects = new Map<string, ReturnType<typeof project>>(), warnings: string[] = [];
-  if (!links) warnings.push('T3 Code provider links are unavailable. Previously recorded links are retained.');
+  if (!providers) warnings.push('T3 Code provider links are unavailable. Previously recorded links are retained.');
+  else if (providers.unreadable.size) warnings.push(`${providers.unreadable.size} T3 Code threads had unreadable provider records. Previously verified links for those providers are retained.`);
   const readPullRequests = pullRequests(db);
   let unreadableMetadata = 0;
   for (const row of selected) {
@@ -158,13 +169,15 @@ function discoverV2(db: DatabaseSync, path: string, databaseRevision: string) {
     Object.assign(session, { title: string(row.title) || 'T3 Code thread', projectID: p.id, created,
       updated: time(row.updated_at) || created, archived: Boolean(row.archived_at),
       model: string(row.model) || 'Unknown model', provider: string(row.default_provider), agent: 'T3 Code',
-      linkedSessionIDs: links && (links.get(nativeID) || []) });
+      linkedSessionIDs: providers && (providers.links.get(nativeID) || []) });
+    const unavailable = providers?.unreadable.get(nativeID);
     const prs = readPullRequests?.(nativeID);
     // Refresh older imports that treated attachments as missing conversation text.
-    const revisionParts = [6, row.updated_at, counts.get(nativeID), items.get(nativeID), links?.get(nativeID)];
+    const revisionParts = [6, row.updated_at, counts.get(nativeID), items.get(nativeID), providers?.links.get(nativeID)];
+    if (unavailable) revisionParts.push([...unavailable].sort());
     // Link mutations need not advance the thread timestamp.
     const revision = digest(prs ? [...revisionParts, prs] : revisionParts);
-    sessions.push({ session, revision, pullRequests: prs, locator: { path, databaseRevision, threadID: nativeID, format: 'v2', metadataPartial: row.valid_payload ? '' : '1' } });
+    sessions.push({ session, revision, unavailableLinkSources: unavailable, pullRequests: prs, locator: { path, databaseRevision, threadID: nativeID, format: 'v2', metadataPartial: row.valid_payload ? '' : '1' } });
   }
   if (unreadableMetadata) warnings.push(`${unreadableMetadata} T3 Code threads had unreadable metadata; model or lineage may be unavailable.`);
   return { sessions, projects: [...projects.values()], warnings };

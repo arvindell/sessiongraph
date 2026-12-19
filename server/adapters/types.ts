@@ -47,6 +47,8 @@ export interface ImportedAttachment {
 }
 export interface Candidate {
   session: Session;
+  /** Only bindings from these providers were unreadable during discovery. */
+  unavailableLinkSources?: Set<string>;
   /** Runtime import option; sources may load referenced attachment bytes only when enabled. */
   storeAttachments?: boolean;
   /** Undefined means unavailable; an empty array is an authoritative empty set. */

@@ -338,6 +338,10 @@ export class SessionGraphStore {
       return { unchanged: false, hadConversation: false };
     }
     const { session } = saved;
+    if (candidate.unavailableLinkSources && session.linkedSessionIDs) {
+      const retained = session.linkedSessionIDs.filter(id => candidate.unavailableLinkSources!.has(id.split(':', 1)[0]));
+      candidate.session.linkedSessionIDs = [...new Set([...(candidate.session.linkedSessionIDs ?? []), ...retained])];
+    }
     const current = saved.revision === candidate.revision && session.coverage?.importedAt &&
       session.importVersion === IMPORT_METADATA_VERSION && !session.coverage.note?.startsWith('Latest import failed:') &&
       this.commitsCurrent(session.id, session) && !this.historyLimitedByOldBudget(session);

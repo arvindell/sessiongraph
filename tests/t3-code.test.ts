@@ -274,6 +274,13 @@ test('refresh keeps a recorded provider binding through unavailable metadata, bu
     bind.run('app', 'claudeAgent', link);
     bind.run('app', 'claudeAgent', link);
     await refresh(1);
+    db.exec("UPDATE orchestration_v2_projection_provider_threads SET payload_json='{'");
+    await refresh(1);
+    assert.match(service.importer.status.warnings!.join(' '), /unreadable provider/);
+    assert.deepEqual(service.getSession('t3-code:app').linkedSessionIDs, [native.id]);
+    db.exec(`UPDATE orchestration_v2_projection_provider_threads SET payload_json='{"nativeThreadRef":{"nativeId":123,"strength":"strong"}}'`);
+    await refresh(1);
+    assert.deepEqual(service.getSession('t3-code:app').linkedSessionIDs, [native.id]);
     db.exec('ALTER TABLE orchestration_v2_projection_provider_threads RENAME TO unavailable');
     await refresh(1);
     await refresh(1);
