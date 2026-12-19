@@ -2,7 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { syncCheckpoints, syncProgress } from './background-cloud';
 import { changeProjects, sameSelection, type ProjectPolicy } from './cloud-projects';
 import { cloudClient, cloudSync } from './cloud-sync';
-import { changeConnections, connections, legacy, progressKey, readToken, workspace, type Connection } from './cloud-workspaces';
+import { changeConnections, connections, legacy, localOnly, progressKey, readToken, workspace, type Connection } from './cloud-workspaces';
 import { invalid, LibraryError, localPath } from './library-query';
 import type { LibraryService } from './library-service';
 import type { SessionGraphStore } from './store';
@@ -134,11 +134,18 @@ export async function runSync(library: LibraryService, options: SyncOptions, io:
     if (!list.length) invalid('Run ssg login to connect a workspace.');
     if (!ask) invalid('Run ssg sync in a terminal to configure a workspace, or use --local.');
     const [index] = await choose(ask, 'Where would you like to sync?', [
-      ...list.map(w => `${w.label} · ${w.slug} · ${mode(w)}`), 'Local only',
+      ...list.map(w => `${w.label} · ${w.slug} · ${mode(w)}`),
+      configured.length ? 'Local only · Stop syncing all workspaces on this computer' : 'Local only',
     ]);
     target = list[index];
     slug = target?.slug;
-    if (!target && !configured.length) store.setting('syncLocalOnly', true);
+    if (!target) {
+      const managed = automatic(store);
+      localOnly(store, generation);
+      const serviceError = managed ? await reconcileWorker(store, io.manage) : undefined;
+      const local = await foreground(store, () => refresh(library, undefined, io));
+      return { ...local, workspaces, serviceError };
+    }
   }
   const setup = !!target && !dryRun && !!(options.configure || options.auto || options.include || options.all || options.none ||
     !token && !target.auto && !target.manual);

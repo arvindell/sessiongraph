@@ -63,6 +63,8 @@ Later `ssg sync` runs refresh the library once and sync **every configured works
 without prompting, including manual ones. A newly connected workspace waits for setup.
 Use `ssg sync --configure` to add another destination or change settings.
 Each workspace has its own source approvals, project selection and checkpoints.
+Choosing **Local only** in setup stops manual and automatic workspace sync on
+this computer and keeps your logins. `ssg sync --local` applies to one run.
 
 `ssg workspaces` lists slugs, URLs, sync modes and login expiry dates. Use
 the first part of the workspace URL (`personal` in `/personal/sessions`) with `--to`.

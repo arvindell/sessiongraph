@@ -184,6 +184,25 @@ test('a full wave of rejected uploads cannot starve a later healthy snapshot', a
   assert.equal(attempts.length, 17);
 });
 
+test('Local only withdraws saved approvals for future plain syncs and the login worker', async t => {
+  const { open, cli, io, worker } = await fixture(t);
+  const store = open();
+  t.after(() => store.close());
+  store.setting('selected', ['codex']);
+  saveGrants(store, undefined, [grant('work')]);
+  await configureCloud(store, ['codex'], false, undefined, async () => ({ version: random(), mode: 'all', ids: [] }));
+  history(store);
+  const fetch = t.mock.method(globalThis, 'fetch', async () => { throw Error('unexpected upload'); });
+  const exit = await runCli(['sync', '--configure'], { ...io, stdout() {}, stderr() {},
+    async ask(question) { assert.match(question, /2\. Local only/); return '2'; } });
+  assert.equal(exit, 0);
+  assert.deepEqual(worker, ['disable']);
+  assert.equal(workspaceList(store)[0].configured, false);
+  assert.deepEqual((await cli('sync')).data.workspaces, []);
+  const cloud = new BackgroundCloud(store); cloud.check(); await cloud.idle();
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
 test('one-time uploads recheck source approval after receiving remote checkpoints', async t => {
   const { open, cli } = await fixture(t);
   const store = open(), work = grant('work'), version = random();

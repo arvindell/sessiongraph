@@ -138,6 +138,26 @@ export function clearWorkspace(store: SessionGraphStore, id: string) {
   store.setting(progressKey(id), {});
 }
 
+/** A persistent Local only choice withdraws upload approvals on this device.
+ * Keep logins and acknowledged history for a future explicit setup. */
+export function localOnly(store: SessionGraphStore, generation: string | undefined) {
+  const previous = legacy(store);
+  changeConnections(store, generation, list => {
+    for (const entry of list) {
+      delete entry.auto;
+      delete entry.manual;
+      store.setting(progressKey(entry.id), {});
+    }
+    if (previous) {
+      store.setting('cloudAuto', null);
+      store.setting('cloudProgress', {});
+      store.db.exec('DELETE FROM cloud_checkpoints');
+    }
+    store.setting('syncLocalOnly', true);
+  });
+  if (previous) rmSync(credential(store, previous.id), { force: true });
+}
+
 export async function logout(store: SessionGraphStore, slug?: string, signal?: AbortSignal) {
   const target = workspace(store, slug);
   if (!target) invalid('No connected workspace. Run ssg login.');
