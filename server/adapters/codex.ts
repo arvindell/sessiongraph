@@ -1,4 +1,5 @@
 import { stat } from 'node:fs/promises';
+import type { Stats } from 'node:fs';
 import { join, sep } from 'node:path';
 import { addText, blankMessage, blankSession, digest, identity, project, toolText } from './common';
 import { readJSONL, transcriptFiles } from './jsonl';
@@ -10,7 +11,9 @@ import { messageMetadata, openAIUsage } from '../usage';
 import { recordedAttachments } from './attachments';
 
 const root = () => sourcePath('codex') || sourceEnv().CODEX_HOME || join(sourceHome(), '.codex');
-const revision = async (path: string) => { const s = await stat(path); return digest([11, s.mtimeMs, s.size]); };
+// The native session ID survives moves. The cache key must not survive
+// switching homes or replacing a rollout with a same-size, same-mtime copy.
+const revision = (path: string, s: Stats) => digest([12, path, s.dev, s.ino, s.ctimeMs, s.mtimeMs, s.size]);
 function changedPaths(value: unknown): string[] {
   if (!value || typeof value !== 'object') return [];
   const changes = Array.isArray(value) ? value : Object.entries(value).map(([path, change]) => ({ ...(change && typeof change === 'object' ? change : {}), path }));
@@ -123,17 +126,18 @@ export const codexAdapter: SessionAdapter = {
     let unsupported = 0;
     for (const path of paths) {
       try {
+      const stats = await stat(path);
       const first = await readJSONL(path, 0, 2_000_000, 100);
       const meta = first.rows.find((r) => r.value.type === 'session_meta')?.value.payload;
       if (!meta?.id || typeof meta.id !== 'string') { unsupported++; continue; }
-      const stats = await stat(path), session = blankSession('codex', meta.id, meta.cwd);
+      const session = blankSession('codex', meta.id, meta.cwd);
       session.title = names.get(meta.id) || (typeof meta.name === 'string' ? meta.name : 'Untitled session');
       const source = meta.source?.subagent?.thread_spawn || meta.source?.sub_agent?.thread_spawn;
       if (meta.source?.subagent || meta.source?.sub_agent) session.origin = 'automated';
       const parent = meta.parent_thread_id || source?.parent_thread_id;
       const fork = meta.forked_from_id || meta.forkedFromId;
       Object.assign(session, { created: Date.parse(meta.timestamp) || stats.birthtimeMs || stats.mtimeMs, updated: stats.mtimeMs, archived: path.includes(`${sep}archived_sessions${sep}`), provider: meta.model_provider || '', agent: 'Codex', parentID: parent ? identity('codex', parent) : undefined, forkID: fork ? identity('codex', fork) : undefined });
-      const candidate = { session, locator: { path }, revision: await revision(path) };
+      const candidate = { session, locator: { path }, revision: revision(path, stats) };
       for (const row of first.rows) {
         const msg = codexRecord(row.value, row.offset, candidate);
         if (session.title === 'Untitled session' && msg?.role === 'user') {
@@ -154,7 +158,7 @@ export const codexAdapter: SessionAdapter = {
   async read(candidate, cursor) {
     if (!cursor) { candidate.locator.executionCwd = ''; candidate.locator.turnID = ''; }
     const page = await readJSONL(candidate.locator.path, Number(cursor || 0));
-    if (page.cursor === undefined && await revision(candidate.locator.path) !== candidate.revision) throw new Error('Session changed during import; import again to capture the latest messages.');
+    if (page.cursor === undefined && revision(candidate.locator.path, await stat(candidate.locator.path)) !== candidate.revision) throw new Error('Session changed during import; import again to capture the latest messages.');
     return { messages: page.rows.flatMap((r) => { const msg = codexRecord(r.value, r.offset, candidate); return msg ? [msg] : []; }), cursor: page.cursor === undefined ? undefined : String(page.cursor), partial: page.partial };
   },
 };

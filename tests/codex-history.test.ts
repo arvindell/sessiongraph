@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
@@ -28,6 +28,20 @@ async function fixture(t: TestContext) {
   }
   return { dir, library, store: library.store, open, rollout };
 }
+
+test('a same-size rollout in another home cannot inherit the previous project’s prompt', async t => {
+  const { dir, library, store, rollout } = await fixture(t);
+  for (const body of ['first', 'other']) {
+    const home = join(dir, body);
+    const file = await rollout(home, prompt(body, 'm'));
+    await utimes(file, 1767312000, 1767312000);
+    await library.setupSources(['codex'], { path: home });
+    assert.equal((await library.importSessions()).imported, 1);
+    assert.equal(store.getSession('codex:one')?.directory, home);
+    assert.equal(store.messages('codex:one').messages[0].fragments[0].text, body);
+    assert.equal(store.allSessions().length, 1);
+  }
+});
 
 test('a worker inherits the approved history location without inheriting shell credentials', async t => {
   const { dir, library, open, rollout } = await fixture(t);
