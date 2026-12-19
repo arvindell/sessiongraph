@@ -291,11 +291,13 @@ export class LibraryService {
     return this.snapshot(() => {
       const session = this.getSession(id), { sessions, byID } = this.sessions(filters);
       const related = new Set([session.parentID, session.forkID, ...(session.linkedSessionIDs || []), ...sessions.filter(s => s.parentID === id || s.forkID === id).map(s => s.id)].filter((value): value is string => Boolean(value)));
-      const items = this.semantic.similar(id, related, 50, byID).flatMap(hit => {
-        const s = byID.get(hit.id);
-        return s ? [{ id: s.id, score: Math.round(hit.score * 1000) / 1000, title: s.title, source: s.source, directory: s.directory, lastActivity: utc(sessionEnd(s)) }] : [];
+      const hits = this.semantic.similar(id, related, sessions.length, byID);
+      const result = page(hits, () => fingerprint(['similar', id, filters, hits]), options);
+      const items = result.items.map(hit => {
+        const s = byID.get(hit.id)!;
+        return { id: s.id, score: Math.round(hit.score * 1000) / 1000, title: s.title, source: s.source, directory: s.directory, lastActivity: utc(sessionEnd(s)) };
       });
-      return { sessionID: id, available: this.semantic.enabled, ...page(items, () => fingerprint(['similar', id, filters, items]), options),
+      return { sessionID: id, available: this.semantic.enabled, ...result, items,
         note: this.semantic.enabled ? 'Similarity of saved prompts. Not a recorded parent, child, fork, or provider link.' : 'Semantic search is off. Enable it in SessionGraph Settings → Search.' };
     });
   }

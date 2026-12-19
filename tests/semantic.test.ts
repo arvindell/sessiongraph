@@ -146,6 +146,19 @@ test('agent similarity filters eligible matches without filtering out the refere
   assert.deepEqual(outside.hits.map((h: any) => h.session.id), ['cursor:outside']);
 });
 
+test('similar session cursors traverse every eligible hit past the first fifty', async t => {
+  const store = new SessionGraphStore(':memory:');
+  const ids = Array.from({ length: 52 }, (_, i) => save(store, `card${i}`, 'Billing', ['Charge the saved card and send an invoice']));
+  const library = new LibraryService(store, [], { service: await indexed(store) });
+  t.after(() => library.close());
+  const first = library.similarSessions(ids[0], { limit: 50 });
+  assert.equal(first.total, 51);
+  assert.ok(first.nextCursor);
+  const last = library.similarSessions(ids[0], { cursor: first.nextCursor });
+  assert.equal(last.nextCursor, null);
+  assert.deepEqual([...first.items, ...last.items].map(s => s.id).sort(), ids.slice(1).sort());
+});
+
 test('similar sessions exclude recorded relationships, and topics group roots with labels', async (t) => {
   const store = new SessionGraphStore(':memory:');
   t.after(() => store.close());
