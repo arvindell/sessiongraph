@@ -43,6 +43,25 @@ test('a same-size rollout in another home cannot inherit the previous project’
   }
 });
 
+test('a truncated reimport retains the saved tail and retries when the rollout is complete', async t => {
+  const { dir, library, store, rollout } = await fixture(t);
+  const file = await rollout(dir, prompt('first'), prompt('last'));
+  await library.setupSources(['codex'], { path: dir });
+  await library.importSessions();
+  const revision = store.revision('codex:one');
+  await writeFile(file, transcript(dir, prompt('first')) + '{"type":"response_item","payload":');
+  for (let i = 0; i < 2; i++) {
+    assert.equal((await library.importSessions()).failed, 1);
+    assert.equal(store.revision('codex:one'), revision);
+    assert.equal(store.getSession('codex:one')?.activity?.userMessages, 2);
+    assert.match(store.getSession('codex:one')?.coverage?.note ?? '', /previous saved history/);
+  }
+  await rollout(dir, prompt('first'), prompt('last'), prompt('more'));
+  assert.equal((await library.importSessions()).imported, 1);
+  assert.equal(store.getSession('codex:one')?.activity?.userMessages, 3);
+  assert.equal(store.getSession('codex:one')?.coverage?.history, 'complete');
+});
+
 test('a worker inherits the approved history location without inheriting shell credentials', async t => {
   const { dir, library, open, rollout } = await fixture(t);
   const before = process.env.CODEX_HOME;

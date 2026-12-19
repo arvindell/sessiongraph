@@ -475,6 +475,13 @@ export class SessionGraphStore {
         this.db.exec('COMMIT');
         return;
       }
+      // A torn tail or unreadable page can look like a valid, shorter history.
+      // Protect complete snapshots through repeated failures. Partial sources
+      // can legitimately replace incomplete items as new evidence arrives.
+      const protectedHistory = previous?.coverage?.history === 'complete' || previous?.coverage?.note?.startsWith('Latest import failed:');
+      if (partial && protectedHistory && this.db.prepare(`SELECT 1 FROM messages m
+        WHERE m.session_id=? AND NOT EXISTS (SELECT 1 FROM staged_messages WHERE id=m.id) LIMIT 1`).get(s.id))
+        throw new Error('Incomplete read omitted saved messages. Run sync again.');
       const keepVectors = vectorsMatch(this.db, s.id, s.title,
         promptsFrom(iterate(this.db, `SELECT data FROM staged_messages WHERE is_user=1 ORDER BY ordinal ${reverse ? 'DESC' : 'ASC'}`)));
       const replacedBlobs = statement(this.db, 'SELECT DISTINCT sha256 FROM attachments WHERE session_id=? AND sha256 IS NOT NULL').all(s.id).map((row) => String(row.sha256));
