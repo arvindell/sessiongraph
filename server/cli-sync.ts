@@ -1,8 +1,8 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { syncCheckpoints, syncProgress } from './background-cloud';
-import { changeProjects, sameSelection, type ProjectPolicy } from './cloud-projects';
+import type { ProjectPolicy } from './cloud-projects';
 import { cloudClient, cloudSync } from './cloud-sync';
-import { changeConnections, connections, credentialError, legacy, localOnly, progressKey, readToken, workspace, type Connection } from './cloud-workspaces';
+import { applyProjects, changeConnections, connections, credentialError, legacy, localOnly, progressKey, readToken, workspace, type Connection } from './cloud-workspaces';
 import { invalid, LibraryError, localPath } from './library-query';
 import type { LibraryService } from './library-service';
 import type { SessionGraphStore } from './store';
@@ -174,25 +174,15 @@ export async function runSync(library: LibraryService, options: SyncOptions, io:
     let approved: ProjectPolicy | undefined;
     if (generation !== store.setting('cloudGeneration')) invalid('Sync settings changed. Try again.');
     if (target && plan) {
-      const { selection, policy, planned, automatic, config } = plan;
+      const { selection, policy, automatic, config } = plan;
       const secret = token ?? readToken(store, target.key);
-      const client = cloudClient(secret, io.signal);
       const checkLocal = () => {
         if (generation !== store.setting('cloudGeneration') || config?.sources.some(s => !store.selected().includes(s)) ||
             config && plan.includeSemantic && !store.setting<{ enabled: boolean }>('semantic')?.enabled)
           invalid('Sources or workspace changed. Try again.');
       };
-      checkLocal();
-      const saved = selection ? await changeProjects(client.projects, { version: policy.version, selection }) : policy;
-      try {
-        checkLocal();
-        approved = config ? await client.projects() : saved;
-        // Use precisely this policy for the first batch. Each remote checkpoint
-        // must still match its version, including during a long backfill.
-        if (approved.version !== saved.version || !sameSelection(planned, saved) || !sameSelection(planned, approved))
-          invalid('Project selection changed. Try again.');
+      const commit = () => {
         if (token) {
-          checkLocal();
           targets[0] = { ...target, manual: config };
         } else changeConnections(store, generation, entries => {
           checkLocal();
@@ -207,20 +197,8 @@ export async function runSync(library: LibraryService, options: SyncOptions, io:
           store.setting(progressKey(entry.id), {});
           targets[0] = entry;
         });
-      } catch (error) {
-        // Compensate only our own write. A newer remote decision wins. Never
-        // undo a restriction or reopen sharing for an unconfigured device.
-        if (selection && policy.mode !== 'all' && (saved.mode === 'all' || saved.ids.some(id => !policy.ids.includes(id)))) {
-          const projects = policy.ids.filter(id => saved.mode === 'all' || saved.ids.includes(id)).map(id => ({ id }));
-          try {
-            await changeProjects(cloudClient(secret, AbortSignal.timeout(15_000)).projects,
-              { version: saved.version, selection: { mode: 'selected', projects } });
-          } catch {
-            throw new LibraryError('CLOUD_SYNC', 'Setup interrupted. Check the project selection in Cloud before syncing again.');
-          }
-        }
-        throw error;
-      }
+      };
+      approved = await applyProjects(secret, policy, selection, { signal: io.signal, verify: !!config, check: checkLocal, commit });
       if (!token && (automatic || target.auto)) serviceError = await reconcileWorker(store, io.manage);
       if (!config) return { ...local, workspaces: [{ slug: target.slug, mode: 'off' }], serviceError };
     }

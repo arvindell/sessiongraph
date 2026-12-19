@@ -1,5 +1,5 @@
 import { createInterface } from 'node:readline/promises';
-import { projectInventory, selectProjects, type ProjectChange, type ProjectPolicy } from './cloud-projects';
+import { plannedPolicy, projectCount, projectInventory, selectProjects, type ProjectSelection } from './cloud-projects';
 import { cloudSync, type Transport } from './cloud-sync';
 import type { Configuration, Connection } from './cloud-workspaces';
 import { invalid, LibraryError } from './library-query';
@@ -7,7 +7,6 @@ import type { SessionGraphStore } from './store';
 
 export type Ask = (question: string) => Promise<string>;
 export type SyncOptions = Record<string, boolean | string | string[]>;
-type Selection = Extract<ProjectChange, { selection: unknown }>['selection'];
 export const terminalCell = (value: unknown) => String(value ?? 'unknown').replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, char => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`);
 
 export function terminalPrompt(json: boolean, ask?: Ask): Ask | undefined {
@@ -71,7 +70,7 @@ export async function setupPlan(store: SessionGraphStore, target: Connection, re
   const selected = store.selected();
   let sources = saved && !guided ? selected.filter(s => saved.sources.includes(s)) : selected;
   let automatic = !!(options.auto || target.auto);
-  let selection: Selection | undefined;
+  let selection: ProjectSelection | undefined;
   let pickProjects = false;
   const keep = policy.mode === 'all' || policy.mode === 'selected' && policy.ids.length > 0;
   if (guided) {
@@ -117,9 +116,8 @@ export async function setupPlan(store: SessionGraphStore, target: Connection, re
   // upload. Scripted --semantic without --auto still applies to one run.
   const includeSemantic = semantic || !guided && !!options.semantic;
   if (guided && !stop) automatic = (await choose(ask!, 'How often?', ['Automatically in the background at login', 'Manually with ssg sync']))[0] === 0;
-  const planned: ProjectPolicy = selection ? { version: policy.version, mode: selection.mode,
-    ids: selection.mode === 'selected' ? selection.projects.map(p => p.id) : [] } : policy;
-  const projects = planned.mode === 'all' ? 'all' : planned.ids.length;
+  const planned = plannedPolicy(policy, selection);
+  const projects = projectCount(planned);
   if (!options.yes) {
     const preview = stop ? undefined : await cloudSync(store, { dryRun: true, selectedOnly: true, sources, semantic: includeSemantic, tools: false },
       { ...remote, projects: async () => planned });
@@ -134,5 +132,5 @@ export async function setupPlan(store: SessionGraphStore, target: Connection, re
     if (!/^y(es)?$/i.test((await ask!(`\n${summary.join('\n')}\nConfirm for ${target.slug}? [y/N] `)).trim())) return;
   }
   const config: Configuration | undefined = stop ? undefined : { id: target.key, sources, semantic, projects };
-  return { selection, policy, planned, automatic, config, includeSemantic };
+  return { selection, policy, automatic, config, includeSemantic };
 }

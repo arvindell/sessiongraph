@@ -11,6 +11,12 @@ export type ProjectChange = { version: string } & (
   { selection: { mode: 'all'; confirmed: true } | { mode: 'selected'; projects: { id: string; label?: string }[] } }
 );
 export type ProjectRequest = (change?: ProjectChange) => Promise<ProjectPolicy>;
+export type ProjectSelection = Extract<ProjectChange, { selection: unknown }>['selection'];
+export const projectCount = (policy: ProjectPolicy) => policy.mode === 'all' ? 'all' as const : policy.ids.length;
+export function plannedPolicy(policy: ProjectPolicy, selection?: ProjectSelection): ProjectPolicy {
+  if (!selection) return policy;
+  return { version: policy.version, mode: selection.mode, ids: selection.mode === 'selected' ? selection.projects.map(p => p.id) : [] };
+}
 export const allWarning = 'Warning: Sharing all sessions includes personal projects, future projects and sessions without a known project.';
 export const chooseProjects = 'Choose projects in Sources or run ssg sync --configure.';
 
@@ -23,7 +29,7 @@ export function validateProjects(value: ProjectPolicy) {
 
 export function sameSelection(a: ProjectPolicy, b: ProjectPolicy) {
   const ids = new Set(a.ids);
-  return a.mode === b.mode && ids.size === b.ids.length && b.ids.every(id => ids.has(id));
+  return a.mode === b.mode && ids.size === b.ids.length && b.ids.every(id => ids.delete(id));
 }
 
 // A native project can be a global bucket spanning unrelated directories.

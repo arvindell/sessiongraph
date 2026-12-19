@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { cloudClient, cloudOrigin } from './cloud-sync';
+import { changeProjects, plannedPolicy, sameSelection, type ProjectPolicy, type ProjectSelection } from './cloud-projects';
 import { invalid, LibraryError } from './library-query';
 import type { SessionGraphStore } from './store';
 
@@ -61,6 +62,38 @@ export function changeConnections(store: SessionGraphStore, generation: string |
     store.setting('cloudGeneration', randomUUID());
     store.db.exec('COMMIT');
   } catch (error) { store.db.exec('ROLLBACK'); throw error; }
+}
+
+/** Both pickers use the same optimistic policy write and local commit. Keep
+ * network requests outside SQLite transactions, including compensation. */
+export async function applyProjects(token: string, policy: ProjectPolicy, selection: ProjectSelection | undefined,
+  options: { signal?: AbortSignal; verify?: boolean; check(): void; commit(approved: ProjectPolicy): void }) {
+  const request = cloudClient(token, options.signal).projects;
+  const planned = plannedPolicy(policy, selection);
+  options.check();
+  const saved = selection ? await changeProjects(request, { version: policy.version, selection }) : policy;
+  try {
+    options.check();
+    const approved = options.verify ? await request() : saved;
+    if (approved.version !== saved.version || !sameSelection(planned, saved) || !sameSelection(planned, approved))
+      invalid('Project selection changed. Try again.');
+    options.check();
+    options.commit(approved);
+    return approved;
+  } catch (error) {
+    // Only remove newly granted access. Compare-and-swap prevents a stale
+    // rollback from overwriting a later decision or reopening private projects.
+    if (selection && policy.mode !== 'all' && (saved.mode === 'all' || saved.ids.some(id => !policy.ids.includes(id)))) {
+      const projects = policy.ids.filter(id => saved.mode === 'all' || saved.ids.includes(id)).map(id => ({ id }));
+      try {
+        await changeProjects(cloudClient(token, AbortSignal.timeout(15_000)).projects,
+          { version: saved.version, selection: { mode: 'selected', projects } });
+      } catch {
+        throw new LibraryError('CLOUD_SYNC', 'Setup interrupted. Check the project selection in Cloud before syncing again.');
+      }
+    }
+    throw error;
+  }
 }
 
 export function knownCredentials(store: SessionGraphStore) {

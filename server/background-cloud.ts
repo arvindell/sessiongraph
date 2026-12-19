@@ -1,14 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import { rmSync, writeFileSync } from 'node:fs';
 import { cloudClient, cloudSync, type Transport } from './cloud-sync';
-import { allWarning, changeProjects, chooseProjects, projectInventory } from './cloud-projects';
+import { allWarning, chooseProjects, projectCount, projectInventory, type ProjectSelection } from './cloud-projects';
 import { fingerprint, invalid, LibraryError } from './library-query';
 import { MODEL_KEY } from './semantic/model';
 import { semanticVersion } from './semantic/text';
 import type { SessionGraphStore } from './store';
 import { activeLease } from './sync-lease';
 import { pinSourceRoots } from './source-paths';
-import { changeConnections, clearWorkspace, connections, credential, destination, legacy, progressKey, readToken,
+import { applyProjects, changeConnections, clearWorkspace, connections, credential, destination, legacy, progressKey, readToken,
   workspace, workspaceList, type Configuration } from './cloud-workspaces';
 
 interface Progress { syncedAt?: number; blocked?: number; error?: string; uploading?: string }
@@ -43,14 +43,33 @@ export async function deviceProjects(store: SessionGraphStore, input: unknown) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) invalid('Invalid project settings.');
   const { workspace: slug, ...change } = input as Record<string, unknown>;
   if (slug !== undefined && typeof slug !== 'string') invalid('Choose a workspace.');
-  const { token } = destination(store, slug);
-  const request = cloudClient(token, AbortSignal.timeout(15_000)).projects;
-  const [inventory, policy] = await Promise.all([projectInventory(store), request()]);
+  const generation = store.setting<string>('cloudGeneration');
+  const { token, target } = destination(store, slug);
+  const config = target ? target.auto ?? target.manual : legacy(store);
+  const sources = store.selected().filter(id => !config || config.sources.includes(id));
+  const signal = AbortSignal.timeout(15_000);
+  const [inventory, policy] = await Promise.all([projectInventory(store, sources), cloudClient(token, signal).projects()]);
   if (!Object.keys(change).length) return { ...inventory, policy };
   if (!('version' in input) || input.version !== policy.version) invalid('Project settings changed. Reopen the picker.');
-  const version = policy.version;
+  const save = (selection: ProjectSelection) => applyProjects(token, policy, selection, {
+    signal,
+    check() {
+      if (generation !== store.setting('cloudGeneration') || sources.some(id => !store.selected().includes(id)))
+        invalid('Source or workspace settings changed. Reopen the picker.');
+    },
+    commit(approved) {
+      if (!config) return;
+      changeConnections(store, generation, list => {
+        const entry = list.find(w => w.id === target?.id);
+        const saved = entry ? entry.auto ?? entry.manual : legacy(store);
+        if (!saved || saved.id !== config.id) invalid('Workspace changed. Reopen the picker.');
+        saved.projects = projectCount(approved);
+        if (!entry) store.setting('cloudAuto', saved);
+      });
+    },
+  });
   if ('mode' in input && input.mode === 'all' && 'confirmed' in input && input.confirmed === true)
-    return changeProjects(request, { version, selection: { mode: 'all', confirmed: true } });
+    return save({ mode: 'all', confirmed: true });
   if (!('mode' in input) || input.mode !== 'selected' || !('ids' in input) || !Array.isArray(input.ids) ||
       input.ids.length > 1000 || new Set(input.ids).size !== input.ids.length ||
       input.ids.some(id => typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id))) invalid('Choose valid projects.');
@@ -59,7 +78,7 @@ export async function deviceProjects(store: SessionGraphStore, input: unknown) {
     if (!local.has(id) && !policy.ids.includes(id)) invalid('Project list changed. Reopen the picker.');
     return { id, label: local.get(id) };
   });
-  return changeProjects(request, { version, selection: { mode: 'selected', projects } });
+  return save({ mode: 'selected', projects });
 }
 
 /** Only this explicit local action can bind a workspace. Remote settings can
@@ -79,7 +98,7 @@ export async function configureCloud(store: SessionGraphStore, sources: string[]
     try {
       const projects = await (verify ?? cloudClient(token, AbortSignal.timeout(15_000)).projects)();
       if (projects.mode === 'unconfigured' || projects.mode === 'selected' && !projects.ids.length) invalid(chooseProjects);
-      next.projects = projects.mode === 'all' ? 'all' : projects.ids.length;
+      next.projects = projectCount(projects);
       if (projects.mode === 'all') warn?.(allWarning);
     } catch (error) {
       if (error instanceof LibraryError) throw error;

@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { blankMessage, blankSession } from '../server/adapters/common';
-import { BackgroundCloud, backgroundStatus, configureCloud, syncCheckpoints } from '../server/background-cloud';
+import { BackgroundCloud, backgroundStatus, configureCloud, deviceProjects, syncCheckpoints } from '../server/background-cloud';
 import { runCli } from '../server/cli';
 import { LibraryService } from '../server/library-service';
 import { codexAdapter } from '../server/adapters/codex';
@@ -238,6 +238,28 @@ test('the custom project picker counts only histories from the chosen sources', 
   assert.doesNotMatch(questions[3], /berry/);
   assert.deepEqual(plan?.config?.sources, ['codex']);
   assert.equal(plan?.config?.projects, 1);
+});
+
+test('the app picker updates the saved project count only for the edited workspace', async t => {
+  const { open, dir, cli } = await fixture(t);
+  const store = open(), path = join(dir, 'one');
+  t.after(() => store.close());
+  store.setting('selected', ['codex']);
+  history(store, 'one', path);
+  saveGrants(store, undefined, [grant('work'), grant('personal')]);
+  const all = { mode: 'all' as const, version: random(), ids: [] };
+  for (const slug of ['work', 'personal']) await configureCloud(store, ['codex'], false, undefined, async () => all, undefined, slug);
+  const id = fingerprint(['directory', path]);
+  let policy: { mode: string; version: string; ids: string[] } = all;
+  t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    const { selection } = JSON.parse(String(init.body));
+    if (selection) policy = { version: random(), mode: selection.mode, ids: selection.projects?.map((p: { id: string }) => p.id) ?? [] };
+    return Response.json(policy);
+  });
+  await deviceProjects(store, { workspace: 'work', mode: 'selected', version: policy.version, ids: [id] });
+  assert.deepEqual((await cli('status')).data.workspaces.map((w: any) => w.projects), [1, 'all']);
+  await deviceProjects(store, { workspace: 'work', mode: 'all', version: policy.version, confirmed: true });
+  assert.equal((await cli('status', '--to', 'work')).data.workspaces[0].projects, 'all');
 });
 
 test('one-time uploads recheck source approval after receiving remote checkpoints', async t => {
