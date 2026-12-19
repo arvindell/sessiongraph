@@ -77,6 +77,29 @@ test('a widened project policy cancels setup before sending session IDs or enabl
   assert.equal(connections(store)[0].auto, undefined);
 });
 
+test('rejected setup restores prior restrictions using the version of its own write', async t => {
+  const { open, cli } = await fixture(t);
+  const store = open(), id = 'b'.repeat(64);
+  t.after(() => store.close());
+  saveGrants(store, undefined, [grant('work')]);
+  store.setting('selected', ['codex']);
+  let policy = { version: random(), mode: 'selected', ids: [id] };
+  t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    const { version, selection } = JSON.parse(String(init.body));
+    if (selection) {
+      assert.equal(version, policy.version);
+      store.setting('selected', []);
+      policy = { version: random(), mode: selection.mode, ids: selection.projects?.map((p: { id: string }) => p.id) ?? [] };
+    }
+    return Response.json(policy);
+  });
+  const result = await cli('sync', '--to', 'work', '--all', '--yes');
+  assert.equal(result.exit, 2);
+  assert.deepEqual(policy.ids, [id]);
+  assert.equal(policy.mode, 'selected');
+  assert.equal(connections(store)[0].manual, undefined);
+});
+
 test('one-time uploads recheck source approval after receiving remote checkpoints', async t => {
   const { open, cli } = await fixture(t);
   const store = open(), work = grant('work'), version = random();

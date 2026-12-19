@@ -165,25 +165,50 @@ export async function runSync(library: LibraryService, options: SyncOptions, io:
     if (generation !== store.setting('cloudGeneration')) invalid('Sync settings changed. Try again.');
     if (target && plan) {
       const { selection, policy, planned, automatic, config } = plan;
-      const client = cloudClient(token ?? readToken(store, target.key), io.signal);
+      const secret = token ?? readToken(store, target.key);
+      const client = cloudClient(secret, io.signal);
+      const checkLocal = () => {
+        if (generation !== store.setting('cloudGeneration') || config?.sources.some(s => !store.selected().includes(s)) ||
+            config && plan.includeSemantic && !store.setting<{ enabled: boolean }>('semantic')?.enabled)
+          invalid('Sources or workspace changed. Try again.');
+      };
+      checkLocal();
       const saved = selection ? await changeProjects(client.projects, { version: policy.version, selection }) : policy;
-      approved = config ? await client.projects() : saved;
-      // Use precisely this policy for the first batch. Each remote checkpoint
-      // must still match its version, including during a long backfill.
-      if (approved.version !== saved.version || !sameSelection(planned, saved) || !sameSelection(planned, approved))
-        invalid('Project selection changed. Try again.');
-      if (!token) {
-        changeConnections(store, generation, entries => {
+      try {
+        checkLocal();
+        approved = config ? await client.projects() : saved;
+        // Use precisely this policy for the first batch. Each remote checkpoint
+        // must still match its version, including during a long backfill.
+        if (approved.version !== saved.version || !sameSelection(planned, saved) || !sameSelection(planned, approved))
+          invalid('Project selection changed. Try again.');
+        if (token) {
+          checkLocal();
+          targets[0] = { ...target, manual: config };
+        } else changeConnections(store, generation, entries => {
+          checkLocal();
           const entry = entries.find(w => w.id === target.id);
-          if (!entry || entry.key !== target.key || config?.sources.some(s => !store.selected().includes(s))) invalid('Sources or workspace changed. Try again.');
+          if (!entry || entry.key !== target.key) invalid('Workspace changed. Try again.');
           entry.auto = automatic ? config : undefined;
           entry.manual = automatic ? undefined : config;
           if (entry.auto) store.setting('autoImport', true);
           store.setting(progressKey(entry.id), {});
           targets[0] = entry;
         });
-        if (automatic || target.auto) serviceError = await reconcileWorker(store, io.manage);
+      } catch (error) {
+        // Compensate only our own write. A newer remote decision wins. Never
+        // undo a restriction or reopen sharing for an unconfigured device.
+        if (selection && policy.mode !== 'all' && (saved.mode === 'all' || saved.ids.some(id => !policy.ids.includes(id)))) {
+          const projects = policy.ids.filter(id => saved.mode === 'all' || saved.ids.includes(id)).map(id => ({ id }));
+          try {
+            await changeProjects(cloudClient(secret, AbortSignal.timeout(15_000)).projects,
+              { version: saved.version, selection: { mode: 'selected', projects } });
+          } catch {
+            throw new LibraryError('CLOUD_SYNC', 'Setup interrupted. Check the project selection in Cloud before syncing again.');
+          }
+        }
+        throw error;
       }
+      if (!token && (automatic || target.auto)) serviceError = await reconcileWorker(store, io.manage);
       if (!config) return { ...local, workspaces: [{ slug: target.slug, mode: 'off' }], serviceError };
     }
     const transfer = plan ? { ...options, semantic: plan.includeSemantic } : options;
