@@ -86,7 +86,7 @@ test('source purge previews then atomically deletes only native-owned history an
   assert.throws(() => agentQueries.find(query => query.name === 'list_messages')!.call(queries, { id: codex.id }), { code: 'NOT_FOUND' });
   await assert.rejects(service.importSessions(['codex']), { code: 'INVALID_ARGUMENT' });
   for (const table of ['message_facts', 'tool_calls', 'turns', 'usage_records']) assert.equal(store.db.prepare(`SELECT count(*) AS n FROM ${table} WHERE session_id=?`).get(codex.id)!.n, 0, `${table} cascades`);
-  assert.equal(store.db.prepare("SELECT count(*) AS n FROM search_messages WHERE search_messages MATCH 'moonstone'").get()!.n, 2, 'only the remaining sources stay indexed');
+  assert.equal(store.db.prepare("SELECT count(*) AS n FROM search_sessions WHERE search_sessions MATCH 'moonstone'").get()!.n, 2, 'only the remaining sources stay indexed');
   assert.equal(service.purgeSources(['codex'], { confirmed: true }).deleted.sessions, 0, 'retry is idempotent');
 });
 

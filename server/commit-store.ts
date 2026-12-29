@@ -5,7 +5,6 @@ import type { CommitIndex, SessionCommit, SessionCommits } from '@sessiongraph/c
 import { abbreviatedSHA } from '@sessiongraph/core/commits';
 import { COMMIT_EXTRACTOR_VERSION, extractCommit } from './commit-extraction';
 import { fingerprint, nextCursor, pageLimit, pageOffset, type PageOptions } from './library-query';
-import { iterate } from './sqlite';
 
 export const COMMIT_SCHEMA = `CREATE TABLE IF NOT EXISTS session_commits (
   session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -17,48 +16,65 @@ export const COMMIT_SCHEMA = `CREATE TABLE IF NOT EXISTS session_commits (
 const supported = new Set(['opencode', 't3-code', 'codex', 'claude-code']);
 export const pendingCommits = (): CommitIndex => ({ version: 0, state: 'pending', count: null, note: 'Refresh sources to index recorded commit operations.' });
 
-/** Called inside the snapshot replacement transaction, after full events have
- * been saved. Evidence always points at an event in the same atomic snapshot. */
-export function writeCommits(db: DatabaseSync, session: Session): CommitIndex {
-  db.prepare('DELETE FROM session_commits WHERE session_id=?').run(session.id);
-  const base = { version: COMMIT_EXTRACTOR_VERSION, indexedAt: Date.now() };
-  if (!supported.has(session.source || '')) return { ...base, state: 'unavailable', count: null, note: 'Commit history unavailable for this source.' };
+/** Examine each tool event as it is derived. Retain only signatures and
+ * extracted evidence until later duplicate calls/results can be ruled out. */
+export function commitWriter(db: DatabaseSync, session: Session, previous?: CommitIndex) {
+  const enabled = supported.has(session.source || '');
+  if (!previous) db.prepare('DELETE FROM session_commits WHERE session_id=?').run(session.id);
   const calls = new Map<string, TimelineItem | null>();
   const results = new Map<string, string | null>();
-  const rows = () => iterate(db, "SELECT data FROM timeline_items WHERE session_id=? AND kind IN ('tool_call','tool_result') ORDER BY ordinal", session.id);
-  let tools = 0, partial = session.coverage?.history !== 'complete' || Boolean(db.prepare('SELECT partial FROM timeline_coverage WHERE session_id=?').get(session.id)?.partial);
-  for (const row of rows()) {
-    const item = JSON.parse(String(row.data)) as TimelineItem; tools++;
-    if (item.kind === 'tool_result' && item.callID) {
+  const seen = new Set<string>();
+  const completed = new Set<string>();
+  const paired = new Set<string>();
+  const evidence: (Pick<SessionCommit, 'sha' | 'operation' | 'repositoryPath'> & {
+    time: number | null; id: string; callID?: string; standalone: boolean;
+  })[] = [];
+  let tools = false, partial = session.coverage?.history !== 'complete' || previous?.state === 'partial';
+  function add(item: TimelineItem) {
+    if (!enabled || seen.has(item.id)) return;
+    seen.add(item.id);
+    tools = true;
+    if (item.kind === 'tool_call') {
+      if (item.callID) {
+        if (paired.has(item.callID)) partial = true;
+        calls.set(item.callID, calls.has(item.callID) ? null : item);
+      }
+      return;
+    }
+    if (item.callID) {
       const signature = fingerprint([item.output, item.exitCode, item.status, item.gitCommit]);
       results.set(item.callID, results.has(item.callID) && results.get(item.callID) !== signature ? null : signature);
     }
-    if (item.kind !== 'tool_call' || !item.callID) continue;
-    // Reused call IDs are ambiguous even if their text happens to match.
-    calls.set(item.callID, calls.has(item.callID) ? null : item);
-  }
-  const completed = new Set<string>();
-  const insert = db.prepare('INSERT OR IGNORE INTO session_commits VALUES (?,?,?,?,?,?)');
-  for (const row of rows()) {
-    const item = JSON.parse(String(row.data)) as TimelineItem;
-    if (item.kind !== 'tool_result') continue;
     const call = item.input ? item : item.callID ? calls.get(item.callID) : undefined;
-    if (!call || call !== item && call.ordinal >= item.ordinal || item.callID && results.get(item.callID) === null) { partial = true; continue; }
+    if (!call || item.callID && results.get(item.callID) === null) { partial = true; return; }
     if (item.callID) completed.add(item.callID);
+    if (item.callID && call !== item) paired.add(item.callID);
     const extracted = extractCommit(call, item);
-    if (!extracted.candidate) continue;
+    if (!extracted.candidate) return;
     const time = item.endTime ?? item.time;
     // Forks can contain copied ancestors. Unknown ownership/time must not turn
     // copied executions into newly attributed child actions.
-    if (time !== null && time < session.created || session.forkID && (time === null || time <= session.created || call.time === null || call.time < session.created)) { partial = true; continue; }
-    if (!extracted.commit) { partial = true; continue; }
-    const { sha, repositoryPath, operation } = extracted.commit;
-    insert.run(session.id, sha, repositoryPath, operation, time, item.id);
+    if (time !== null && time < session.created || session.forkID && (time === null || time <= session.created || call.time === null || call.time < session.created)) { partial = true; return; }
+    if (!extracted.commit) { partial = true; return; }
+    evidence.push({ ...extracted.commit, time, id: item.id, callID: item.callID, standalone: Boolean(item.input) });
   }
-  for (const [id, call] of calls) if (call && !completed.has(id) && /\bgit\b[\s\S]*\b(?:commit|cherry-pick)\b/.test(call.input || '')) partial = true;
-  const count = Number(db.prepare('SELECT count(*) AS n FROM session_commits WHERE session_id=?').get(session.id)!.n);
-  return { ...base, state: !tools ? 'unavailable' : partial ? 'partial' : 'indexed', count: !tools ? null : count,
-    note: !tools ? 'No tool executions recorded.' : partial ? 'Some commits may be missing.' : count ? 'Confirmed commits from saved tool results.' : 'No recorded commits found.' };
+  function finish(): CommitIndex {
+    if (!tools && previous?.state === 'unavailable') return previous;
+    const base = { version: COMMIT_EXTRACTOR_VERSION, indexedAt: Date.now() };
+    if (!enabled || !tools && !previous) return { ...base, state: 'unavailable', count: null,
+      note: enabled ? 'No tool executions recorded.' : 'Commit history unavailable for this source.' };
+    partial ||= Boolean(db.prepare('SELECT partial FROM timeline_coverage WHERE session_id=?').get(session.id)?.partial);
+    const insert = db.prepare('INSERT OR IGNORE INTO session_commits VALUES (?,?,?,?,?,?)');
+    for (const e of evidence) {
+      if (e.callID && (results.get(e.callID) === null || !e.standalone && !calls.get(e.callID))) continue;
+      insert.run(session.id, e.sha, e.repositoryPath, e.operation, e.time, e.id);
+    }
+    for (const [id, call] of calls) if (call && !completed.has(id) && /\bgit\b[\s\S]*\b(?:commit|cherry-pick)\b/.test(call.input || '')) partial = true;
+    const count = Number(db.prepare('SELECT count(*) AS n FROM session_commits WHERE session_id=?').get(session.id)!.n);
+    return { ...base, state: partial ? 'partial' : 'indexed', count,
+      note: partial ? 'Some commits may be missing.' : count ? 'Confirmed commits from saved tool results.' : 'No recorded commits found.' };
+  }
+  return { add, finish };
 }
 function commit(row: Record<string, unknown>): SessionCommit {
   return { sessionID: String(row.session_id), sha: String(row.sha), repositoryPath: String(row.repository_path), operation: row.operation as SessionCommit['operation'], occurredAt: row.occurred_at === null ? null : Number(row.occurred_at), evidenceEventID: String(row.evidence_event_id) };

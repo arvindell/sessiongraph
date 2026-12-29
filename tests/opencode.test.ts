@@ -186,7 +186,7 @@ test('OpenCode continues after a byte-targeted page without skipping messages', 
   const [candidate] = (await adapter.discover()).sessions;
   const first = await adapter.read(candidate);
   assert.deepEqual(first.messages.map(message => message.id), ['turn-4', 'turn-3', 'turn-2']);
-  assert.equal(first.cursor, '3');
+  assert.equal(first.cursor, '2:turn-2');
   const last = await adapter.read(candidate, first.cursor);
   assert.deepEqual(last.messages.map(message => message.id), ['turn-1']);
   assert.equal(last.cursor, undefined);
@@ -306,7 +306,7 @@ test('OpenCode pages are pinned to one private snapshot and unrelated sessions d
   for (let i = 0; i < 125; i++) message(db, 2, `m${i}`, { type: 'user', text: `Prompt ${i}` }, [], 'ses_test', i);
   const found = await adapter.discover(), candidate = found.sessions.find(c => c.session.nativeID === 'ses_test')!;
   const first = await adapter.read(candidate);
-  assert.equal(first.messages.length, 60); assert.equal(first.cursor, '60');
+  assert.equal(first.messages.length, 60); assert.equal(first.cursor, '65:m65');
   message(db, 2, 'new', { type: 'user', text: 'Not in the pinned copy' }, [], 'ses_other', 200);
   const second = await adapter.read(candidate, first.cursor), third = await adapter.read(candidate, second.cursor);
   assert.equal(second.messages.length, 60); assert.equal(third.messages.length, 5); assert.equal(third.cursor, undefined);
@@ -317,6 +317,18 @@ test('OpenCode pages are pinned to one private snapshot and unrelated sessions d
   assert.notEqual(other.revision, found.sessions.find(c => c.session.nativeID === 'ses_other')!.revision);
   await assert.rejects(adapter.read(candidate, 'bad'), /cursor/);
   await assert.rejects(adapter.read(candidate), /changed during import/);
+}));
+
+test('OpenCode keyset pages include tied and missing positions across page boundaries', async () => fixture(async (_root, _path, db, adapter) => {
+  schema(db, 2); session(db, 2);
+  for (let i = 0; i < 151; i++) message(db, 2, `m:${i}`, { type: 'user', text: `Prompt ${i}` });
+  db.exec("UPDATE session_message SET seq=NULL WHERE CAST(substr(id,3) AS INTEGER)>=62");
+  const { store, importer } = await importAll(adapter);
+  try {
+    assert.deepEqual(importer.status.errors, []);
+    const expected = db.prepare('SELECT id FROM session_message ORDER BY seq,id').all();
+    assert.deepEqual(store.db.prepare('SELECT id FROM messages ORDER BY ordinal').all(), expected);
+  } finally { store.close(); }
 }));
 
 test('OpenCode V2 revisions follow each session event sequence, including in-place part edits', async () => fixture(async (_root, _path, db, adapter) => {
@@ -331,6 +343,34 @@ test('OpenCode V2 revisions follow each session event sequence, including in-pla
   db.exec("UPDATE event_sequence SET seq=5 WHERE aggregate_id='ses_test'");
   assert.notEqual(await revisionOf('ses_test'), before);
   assert.equal(await revisionOf('ses_other'), other);
+}));
+
+test('OpenCode refreshes independently changed todos, header and project while reusing stable event sequences', async () => fixture(async (_root, _path, db, adapter) => {
+  schema(db, 2); session(db, 2);
+  message(db, 2, 'prompt', { type: 'user', content: [{ type: 'text', text: 'Start' }] });
+  db.exec(`CREATE TABLE event_sequence(aggregate_id TEXT PRIMARY KEY, seq INTEGER NOT NULL);
+    INSERT INTO event_sequence VALUES ('ses_test', 1);
+    CREATE TABLE todo_v2(session_id TEXT, content TEXT, status TEXT, position INTEGER);
+    INSERT INTO todo_v2 VALUES ('ses_test','Review','pending',0);
+    CREATE TABLE project(id TEXT PRIMARY KEY, name TEXT, worktree TEXT, sandboxes TEXT);
+    INSERT INTO project VALUES ('project','Before','/fixture','[]');`);
+  const { store, importer } = await importAll(adapter);
+  try {
+    assert.deepEqual(importer.status.errors, []);
+    assert.equal(store.db.prepare('SELECT content FROM todos').get()?.content, 'Review');
+    assert.ok(store.db.prepare("SELECT 1 FROM discovery_cache WHERE kind='completed'").get());
+    db.exec("UPDATE todo_v2 SET content='Ship'; UPDATE project SET name='After'");
+    importer.sync(['opencode']); await importer.settled();
+    assert.deepEqual(importer.status.errors, []);
+    assert.equal(store.db.prepare('SELECT content FROM todos').get()?.content, 'Ship');
+    assert.equal(store.library([], false).projects[0].name, 'After');
+    db.exec("UPDATE session_v2 SET title='Renamed'; DELETE FROM todo_v2");
+    importer.sync(['opencode']); await importer.settled();
+    assert.equal(store.getSession('opencode:ses_test')?.title, 'Renamed');
+    assert.equal(store.db.prepare('SELECT content FROM todos').get(), undefined);
+    importer.sync(['opencode']); await importer.settled();
+    assert.equal(importer.status.unchanged, 1);
+  } finally { store.close(); }
 }));
 
 test('OpenCode sessions without an event sequence still detect in-place part edits', async () => fixture(async (_root, _path, db, adapter) => {

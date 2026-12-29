@@ -26,7 +26,7 @@ async function fixture(t: TestContext, platform = process.platform) {
   await copyFile('bin/sessiongraph.mjs', join(resources, 'cli-launcher.mjs'));
   await writeFile(join(resources, 'cli.mjs'), await cliBundle());
   await writeFile(join(resources, 'server.mjs'), '// Fixture server');
-  for (const file of ['semantic-worker.mjs', 'ort-wasm-simd-threaded.mjs', 'ort-wasm-simd-threaded.wasm']) await writeFile(join(resources, file), '// Fixture semantic runtime');
+  for (const file of ['library-thread.mjs', 'semantic-worker.mjs', 'ort-wasm-simd-threaded.mjs', 'ort-wasm-simd-threaded.wasm']) await writeFile(join(resources, file), '// Fixture worker runtime');
   await writeFile(join(resources, 'LICENSE'), 'Fixture license');
   await writeFile(join(resources, 'web', 'index.html'), '<!doctype html><title>Fixture</title>');
   await writeFile(join(resources, 'cli-package.json'), JSON.stringify({ version: '9.8.7', buildID: 'a'.repeat(64) }));

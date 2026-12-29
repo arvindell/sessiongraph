@@ -47,6 +47,8 @@ export interface ImportedAttachment {
 }
 export interface Candidate {
   session: Session;
+  /** Verified source bytes, for append-only transcripts with stable byte offsets. */
+  checkpoint?: { bytes: number; digest: string };
   /** Only bindings from these providers were unreadable during discovery. */
   unavailableLinkSources?: Set<string>;
   /** Runtime import option; sources may load referenced attachment bytes only when enabled. */
@@ -78,5 +80,6 @@ export interface SessionAdapter {
   changeMarker?(): Promise<string>;
   detect(): Promise<boolean>;
   discover(): Promise<Discovery>;
+  checkpoint?(candidate: Candidate, prior?: Candidate['checkpoint']): Promise<boolean>;
   read(candidate: Candidate, cursor?: string): Promise<HistoryPage>;
 }

@@ -103,9 +103,8 @@ test('Unicode queries and FTS use the same normalization while saved text and ex
     const saved = store.db.prepare('SELECT data FROM messages').get()!.data;
     // Emulate the preceding derived version, which put original spelling directly into FTS.
     const rowid = store.db.prepare('SELECT rowid FROM messages').get()!.rowid;
-    store.db.exec('DELETE FROM search_sessions; DELETE FROM search_messages;');
+    store.db.exec('DELETE FROM search_sessions;');
     store.db.prepare('INSERT INTO search_sessions (rowid, prompts) VALUES (?,?)').run(rowid, fragments[0].text);
-    store.db.prepare('INSERT INTO search_messages (rowid, text) VALUES (?,?)').run(rowid, fragments[0].text);
     store.db.prepare('UPDATE timeline_coverage SET derived_version=?').run(DERIVED_VERSION - 1);
     assert.equal(store.deriveStale(), 1);
     check();
@@ -154,11 +153,9 @@ test('terms can span messages and metadata, but quoted phrases cannot span messa
     const before = hits();
     store.rebuildDerived(); store.deriveStale();
     assert.deepEqual(hits(), before, 'backfill keeps the same matches and snippets');
-    for (const table of ['search_sessions', 'search_messages'])
-      assert.equal(store.db.prepare(`SELECT count(*) AS n FROM ${table}`).get()!.n, 2, 'backfill keeps one index row per message');
+    assert.equal(store.db.prepare('SELECT count(*) AS n FROM search_sessions').get()!.n, 2, 'backfill keeps one index row per message');
     store.db.prepare('DELETE FROM sessions WHERE id=?').run(s.id);
-    for (const table of ['search_sessions', 'search_messages'])
-      assert.equal(store.db.prepare(`SELECT count(*) AS n FROM ${table} WHERE ${table} MATCH 'comet'`).get()!.n, 0);
+    assert.equal(store.db.prepare("SELECT count(*) AS n FROM search_sessions WHERE search_sessions MATCH 'comet'").get()!.n, 0);
   } finally { store.close(); }
 });
 
@@ -180,11 +177,11 @@ test('re-imports replace indexed text and deleted sessions leave the index', () 
     assert.equal(search('nebula').total, 1);
     store.db.prepare('DELETE FROM sessions WHERE id=?').run(b.id);
     assert.equal(search('nebula').total, 0);
-    assert.equal(store.db.prepare("SELECT count(*) AS n FROM search_messages WHERE search_messages MATCH 'nebula'").get()!.n, 0, 'triggers remove message rows');
+    assert.equal(store.db.prepare("SELECT count(*) AS n FROM search_sessions WHERE search_sessions MATCH 'nebula'").get()!.n, 0, 'triggers remove message rows');
   } finally { store.close(); }
 });
 
-test('matches find their session by message rowid range, and by message rows when ranges interleave', () => {
+test('matches find their session by exact rowid runs even when messages interleave', () => {
   const a = session('a', 'First'),
     b = session('b', 'Second');
   const { store, ids } = library([
@@ -230,7 +227,6 @@ test('each result shows its own newest matching passage, with contiguous or inte
     const { rowid } = store.db
       .prepare(`INSERT INTO messages (session_id,id,ordinal,data,time,is_user) VALUES (?, 'late', 9, ?, NULL, 1) RETURNING rowid`)
       .get(id('a'), JSON.stringify(message('late', [{ kind: 'You', time: 1, text: 'lantern latest in a' }])))!;
-    store.db.prepare('INSERT INTO search_messages (rowid, text) VALUES (?, ?)').run(rowid, 'lantern latest in a');
     store.db.prepare("INSERT INTO search_sessions (rowid, prompts, replies, tools, files) VALUES (?, 'lantern latest in a', '', '', '')").run(rowid);
     assert.deepEqual(excerpts('lantern'), { ...expected, [id('a')]: 'lantern latest in a' });
   } finally { store.close(); }

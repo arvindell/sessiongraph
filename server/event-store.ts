@@ -24,15 +24,15 @@ export const EVENT_SCHEMA = `CREATE TABLE IF NOT EXISTS timeline_items (
     derived_version INTEGER);`;
 
 /** Replaces a session's events. Callers add items in order, then finish to record coverage. */
-export function eventWriter(db: DatabaseSync, id: string, reusePrefix = false) {
-  let next = 0, keeping = reusePrefix;
+export function eventWriter(db: DatabaseSync, id: string, reusePrefix = false, offset = 0, partial = false) {
+  let next = offset, keeping = reusePrefix;
   function replaceTail() {
     db.prepare('DELETE FROM timeline_items WHERE session_id=? AND ordinal>=?').run(id, next);
     keeping = false;
   }
   if (!keeping) replaceTail();
   const insert = db.prepare('INSERT OR IGNORE INTO timeline_items VALUES (?,?,?,?,?,?,?,?,?,?,?)');
-  let partial = false, legacy = false;
+  let legacy = false;
   return {
     message(message: ImportedMessage, unchanged = false) {
       legacy ||= !message.events;
@@ -50,6 +50,7 @@ export function eventWriter(db: DatabaseSync, id: string, reusePrefix = false) {
       const note = [legacy ? 'Some items were reconstructed from an older flattened import; tool inputs/results cannot be paired there. Refresh sources to import structured events.' : '', partial ? 'Some event content is missing, unsupported, redacted, or source-truncated.' : ''].filter(Boolean).join(' ');
       db.prepare('INSERT OR REPLACE INTO timeline_coverage (session_id, partial, note, revision, derived_version) VALUES (?,?,?,?,?)')
         .run(id, Number(partial || legacy), note || null, randomUUID(), derivedVersion);
+      return partial || legacy;
     },
   };
 }

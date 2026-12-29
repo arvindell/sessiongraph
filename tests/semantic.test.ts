@@ -58,6 +58,113 @@ async function indexed(store: SessionGraphStore, calls?: string[][]) {
   return semantic;
 }
 
+test('semantic checkpoints persist centroids, skip unchanged prompts and requeue changed provider ownership', async t => {
+  const store = new SessionGraphStore(':memory:');
+  t.after(() => store.close());
+  const calls: string[][] = [];
+  const id = save(store, 'card', 'Billing', ['Charge customers automatically using a saved card']);
+  save(store, 'deploy', 'GitLab', ['Fix the automated deployment pipeline']);
+  const run = async () => { const service = await indexed(store, calls); service.close(); };
+  await run();
+  assert.equal(store.db.prepare('SELECT count(*) n FROM semantic_centroids').get()?.n, 2);
+  assert.equal(store.db.prepare('SELECT * FROM semantic_queue').get(), undefined);
+  calls.length = 0;
+  await run();
+  assert.deepEqual(calls, []);
+  store.db.prepare("UPDATE sessions SET title='Card payments' WHERE id=?").run(id);
+  await run();
+  assert.equal(calls.flat().length, 1);
+  const thread = { session: { ...blankSession('t3-code', 't'), linkedSessionIDs: [id] }, locator: {}, revision: 'r' };
+  store.upsert(thread);
+  await run();
+  assert.equal(store.db.prepare('SELECT 1 FROM semantic_centroids WHERE session_id=?').get(id), undefined);
+  store.db.exec("DELETE FROM sessions WHERE id='t3-code:t'");
+  await run();
+  assert.ok(store.db.prepare('SELECT 1 FROM semantic_centroids WHERE session_id=?').get(id));
+});
+
+test('a prompt edited during inference stays queued until its new text has been indexed', async t => {
+  const store = new SessionGraphStore(':memory:');
+  t.after(() => store.close());
+  const id = save(store, 'live', 'Work', ['Charge the saved card']);
+  const engine = fakeEngine()();
+  const embed = engine.embed;
+  engine.embed = async texts => {
+    save(store, 'live', 'Work', ['Fix the deployment pipeline'], {}, 'r2');
+    return embed(texts);
+  };
+  const service = new SemanticService(store, { engine: () => engine, interval: 0 });
+  service.configure({ enabled: true });
+  await service.idle();
+  service.close();
+  assert.equal(store.db.prepare('SELECT id FROM semantic_queue').get()?.id, id);
+  assert.equal(store.db.prepare('SELECT * FROM semantic_chunks').get(), undefined);
+  const updated = await indexed(store);
+  assert.equal(store.db.prepare('SELECT * FROM semantic_queue').get(), undefined);
+  assert.equal(store.db.prepare('SELECT text FROM semantic_chunks').get()?.text, 'Fix the deployment pipeline');
+  updated.close();
+});
+
+test('a provider claimed during inference cannot publish a second copy of the prompt', async t => {
+  const store = new SessionGraphStore(':memory:');
+  t.after(() => store.close());
+  const id = save(store, 'provider', 'Billing', ['Charge the saved card']);
+  const engine = fakeEngine()();
+  const embed = engine.embed;
+  engine.embed = async texts => {
+    store.upsert({ session: { ...blankSession('t3-code', 'app'), linkedSessionIDs: [id] }, locator: {}, revision: 'r' });
+    return embed(texts);
+  };
+  const service = new SemanticService(store, { engine: () => engine, interval: 0 });
+  service.configure({ enabled: true });
+  await service.idle();
+  service.close();
+  assert.equal(store.db.prepare('SELECT 1 FROM semantic_sessions WHERE session_id=?').get(id), undefined);
+  assert.ok(store.db.prepare('SELECT 1 FROM semantic_queue WHERE id=?').get(id));
+  const resumed = await indexed(store);
+  assert.equal(store.db.prepare('SELECT 1 FROM semantic_queue').get(), undefined);
+  assert.equal(store.db.prepare('SELECT session_id FROM semantic_sessions').get()?.session_id, 't3-code:app');
+  resumed.close();
+});
+
+test('recorded relationships supersede similarity even when the vectors stay the same', async t => {
+  const store = new SessionGraphStore(':memory:');
+  t.after(() => store.close());
+  const root = save(store, 'one', 'Billing', ['Charge the saved card']);
+  const fork = save(store, 'two', 'Billing', ['Charge the saved card']);
+  const service = await indexed(store);
+  t.after(() => service.close());
+  assert.equal(service.links().length, 1);
+  store.db.prepare('UPDATE sessions SET fork_id=? WHERE id=?').run(root, fork);
+  service.start(); await service.idle();
+  assert.equal(service.links().length, 0);
+  store.db.prepare('UPDATE sessions SET fork_id=NULL WHERE id=?').run(fork);
+  service.start(); await service.idle();
+  assert.equal(service.links().length, 1);
+});
+
+test('pausing during pair selection keeps pending links and reuses completed embeddings on restart', async t => {
+  const store = new SessionGraphStore(':memory:');
+  t.after(() => store.close());
+  for (const id of ['one', 'two']) save(store, id, 'Billing', ['Charge the saved card']);
+  const engine = fakeEngine()();
+  const service = new SemanticService(store, { engine: () => engine, interval: 0 });
+  engine.pairs = async () => { service.configure({ paused: true }); return []; };
+  service.configure({ enabled: true });
+  await service.idle();
+  service.close();
+  assert.equal(store.db.prepare('SELECT count(*) n FROM semantic_refresh').get()?.n, 2);
+  assert.equal(store.db.prepare('SELECT 1 FROM semantic_links').get(), undefined);
+  const calls: string[][] = [];
+  const resumed = new SemanticService(store, { engine: fakeEngine(calls), interval: 0 });
+  resumed.configure({ paused: false });
+  await resumed.idle();
+  assert.equal(resumed.links().length, 1);
+  assert.equal(store.db.prepare('SELECT 1 FROM semantic_refresh').get(), undefined);
+  assert.deepEqual(calls, []);
+  resumed.close();
+});
+
 test('prompt cleaning keeps what a person typed and bounds chunks', () => {
   assert.equal(cleanPrompt('<system-reminder>ignore me</system-reminder> Fix   the login\n<tool-call>{"x":1}</tool-call>'), 'Fix the login');
   assert.equal(cleanPrompt('see ```' + 'x'.repeat(400) + '``` please'), 'see [code] please');
@@ -208,6 +315,17 @@ test('model downloads are verified before use and the worker reports load failur
   const engine = new WorkerEngine(dir, 1_000, 1);
   t.after(() => engine.close());
   await assert.rejects(engine.embed(['hello']), /ENOENT|no such file/);
+});
+
+test('a retiring semantic worker cannot reject requests on its replacement', async t => {
+  const engine = new WorkerEngine(tmpdir(), 1_000, 1);
+  t.after(() => engine.close());
+  const vectors = [Float32Array.of(1, 0), Float32Array.of(1, 0)];
+  const interrupted = assert.rejects(engine.pairs(vectors, .9, 1), /closed/);
+  engine.close();
+  const replacement = engine.pairs(vectors, .9, 1);
+  await interrupted;
+  assert.deepEqual(await replacement, [[0, 1, 1]]);
 });
 
 test('constellation pairs are strong, capped per session, and never duplicate recorded relationships', async (t) => {

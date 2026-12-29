@@ -162,8 +162,12 @@ export async function installDesktopCli(options: InstallOptions) {
       await copyFile(join(resources, 'cli-launcher.mjs'), join(stage, 'bin', 'sessiongraph.mjs'));
       await copyFile(join(resources, 'cli.mjs'), join(stage, 'dist-server', 'cli.mjs'));
       await copyFile(join(resources, 'server.mjs'), join(stage, 'dist-server', 'server.mjs'));
-      // Semantic search worker and WASM runtime; keep in sync with scripts/prepare-desktop.mjs.
-      for (const file of ['semantic-worker.mjs', 'ort-wasm-simd-threaded.mjs', 'ort-wasm-simd-threaded.wasm']) await copyFile(join(resources, file), join(stage, 'dist-server', file));
+      // Library worker and semantic runtime; keep in sync with scripts/prepare-desktop.mjs.
+      for (const file of ['library-thread.mjs', 'semantic-worker.mjs', 'ort-wasm-simd-threaded.mjs', 'ort-wasm-simd-threaded.wasm']) await copyFile(join(resources, file), join(stage, 'dist-server', file));
+      if (platform === 'darwin' && await exists(join(resources, 'semantic-pairs'))) {
+        await copyFile(join(resources, 'semantic-pairs'), join(stage, 'dist-server', 'semantic-pairs'));
+        await chmod(join(stage, 'dist-server', 'semantic-pairs'), 0o755);
+      }
       await copyFile(join(resources, 'LICENSE'), join(stage, 'LICENSE'));
       await cp(join(resources, 'web'), join(stage, 'dist'), { recursive: true });
       await writeFile(join(stage, 'package.json'), JSON.stringify({ name: 'sessiongraph', version: metadata.version, type: 'module', sessionGraphDesktopExecutable: executable }), { mode: 0o600 });

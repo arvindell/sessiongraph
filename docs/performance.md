@@ -15,6 +15,7 @@ pnpm benchmark:rendering tmp/performance/rendering.json
 pnpm benchmark:navigation tmp/performance/navigation.json
 pnpm benchmark:publishing tmp/performance/publishing.json
 pnpm benchmark:library tmp/performance/library.json
+pnpm benchmark:refresh
 
 pnpm test:rendering
 pnpm test:navigation
@@ -27,9 +28,12 @@ pnpm test:navigation
   neither a physical-display FPS guarantee.
 - [Publishing runner](../scripts/benchmark-publishing.ts): snapshot preparation
   against a synthetic SQLite library.
+- [Refresh runner](../scripts/benchmark-refresh.ts): initial import, unchanged sync,
+  appends, reindexing, search during import, and startup previews. Set `PERF_RUNS`
+  and `PERF_MESSAGES` to adjust the synthetic Codex workload.
 - [Library runner](../scripts/benchmark-library.ts): session storage (import writes,
   library loads, message/event reads, unchanged sync, SQL aggregates, purge previews)
-  against a synthetic library. On v12 it also measures full-text queries, derived
+  against a synthetic library. On v12 and later it also measures full-text queries, derived
   aggregates, saved-history backfill, row counts, and database size. Common measurements
   can run in a baseline checkout; `PERF_MIGRATE_FROM` upgrades a library that checkout wrote and
   `PERF_COMPARE` checks every migrated session against its `PERF_DUMP` output.
@@ -50,11 +54,11 @@ the broad queries match every synthetic session, while `"session 1234"` is selec
 
 Schema migration and saved-history backfill are different operations: v11 converts
 session/project metadata, while v12 adds tables and queues derivation of saved
-messages. The runner measures backfill through the app's `HistoryIndexer`, including
-per-session transactions and yielding between sessions. Pending sessions are selected
-in bounded queues and rechecked under each transaction. The app yields between
-sessions, but an individual session still runs synchronously on the backend; very
-large sessions can delay requests. These fixtures have three short turns per session.
+messages. In v13, the app builds the message ownership map and retires the old
+keyword index in background transactions. The runner measures backfill through
+`HistoryIndexer`, including per-session transactions and yielding between sessions.
+The app runs backfill in a worker; SQLite serializes competing writes. These
+fixtures have three short turns per session.
 
 ### Normalized-history measurements (2026-12-02)
 

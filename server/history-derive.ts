@@ -18,6 +18,9 @@ import { normalize } from '../src/search/engine';
  * re-derived from saved history in the background; sources are never re-read.
  */
 export const DERIVED_VERSION = 4;
+/** Facts are current; only the first keyword pass is pending. A version
+ * change invalidates this shortcut just like any other derived checkpoint. */
+export const KEYWORDS_PENDING = -DERIVED_VERSION;
 /** A turn's active run ends at the first idle gap longer than this. */
 export const TURN_IDLE_MS = 30 * 60_000;
 /** Tool output indexed per fragment for keyword search. Prompts, replies and paths are indexed in full. */
@@ -172,11 +175,8 @@ export const DERIVED_INDEXES = `
   CREATE INDEX IF NOT EXISTS attachments_sha ON attachments(sha256) WHERE sha256 IS NOT NULL;
   CREATE VIRTUAL TABLE IF NOT EXISTS search_sessions USING fts5(prompts, replies, tools, files,
     content='', contentless_delete=1, tokenize='unicode61 remove_diacritics 2', prefix='2 3');
-  CREATE VIRTUAL TABLE IF NOT EXISTS search_messages USING fts5(text,
-    content='', contentless_delete=1, detail=none, tokenize='unicode61 remove_diacritics 2', prefix='2 3');
   CREATE VIRTUAL TABLE IF NOT EXISTS search_terms USING fts5vocab(search_sessions, row);
-  CREATE TRIGGER IF NOT EXISTS search_sessions_delete AFTER DELETE ON messages BEGIN DELETE FROM search_sessions WHERE rowid = old.rowid; END;
-  CREATE TRIGGER IF NOT EXISTS search_messages_delete AFTER DELETE ON messages BEGIN DELETE FROM search_messages WHERE rowid = old.rowid; END;`;
+  CREATE TRIGGER IF NOT EXISTS search_sessions_delete AFTER DELETE ON messages BEGIN DELETE FROM search_sessions WHERE rowid = old.rowid; END;`;
 
 type Usage = NonNullable<ImportedMessage['usage']>;
 type CallEvent = Omit<TimelineItem, 'text' | 'output'> & { inputChars: number | null; outputChars: number | null };
@@ -220,6 +220,14 @@ interface Turn {
   compactions: number;
   reasoning: number;
 }
+export interface DerivationCursor {
+  ordinal: number;
+  turn?: Turn;
+  tools: number;
+  failures: number;
+  usage: RecordedUsage[];
+  partial: boolean;
+}
 
 const flag = (value: boolean | null | undefined) => (value === true ? 1 : value === false ? 0 : null);
 const STATUSES = new Set(['pending', 'running', 'completed', 'failed', 'unknown']);
@@ -244,7 +252,6 @@ function clear(db: DatabaseSync, id: string, messagesKept: boolean) {
   if (messagesKept) {
     statement(db, 'DELETE FROM message_facts WHERE session_id=?').run(id);
     statement(db, 'DELETE FROM attachments WHERE session_id=?').run(id);
-    statement(db, 'DELETE FROM search_messages WHERE rowid IN (SELECT rowid FROM messages WHERE session_id=?)').run(id);
     statement(db, 'DELETE FROM search_sessions WHERE rowid IN (SELECT rowid FROM messages WHERE session_id=?)').run(id);
   }
 }
@@ -259,14 +266,16 @@ export function deriveHistory(
   db: DatabaseSync,
   session: Pick<Session, 'id' | 'forkID'>,
   rows: Iterable<Record<string, unknown>>,
-  options: { events: boolean; indexed?: ReadonlySet<number> }
+  options: { events: boolean; indexed?: ReadonlySet<number>; resume?: DerivationCursor;
+    deferKeywords?: boolean; onTool?: (item: TimelineItem) => void }
 ) {
   const id = session.id;
-  clear(db, id, !options.events);
+  const { resume } = options;
+  if (!resume) clear(db, id, !options.events);
   // Byte-identical messages with unchanged ordinals form a reusable prefix.
   // Calls, usage and turn aggregates still need the full ordered context.
   let prefix = Boolean(options.indexed?.size);
-  const writer = options.events ? eventWriter(db, id, prefix) : undefined;
+  const writer = options.events ? eventWriter(db, id, prefix, resume?.ordinal, resume?.partial) : undefined;
   const fact = statement(
     db,
     `INSERT OR REPLACE INTO message_facts (session_id, message_id, ordinal, time, role, kind, error, prompt, turn, inherited, native_turn_id,
@@ -280,11 +289,7 @@ export function deriveHistory(
     db,
     'INSERT OR REPLACE INTO attachments (session_id, message_id, position, name, mime, bytes, sha256, uri) VALUES (?,?,?,?,?,?,?,?)'
   );
-  const messageText = statement(db, 'INSERT INTO search_messages (rowid, text) VALUES (?,?)');
-  const fieldsText = statement(
-    db,
-    'INSERT INTO search_sessions (rowid, prompts, replies, tools, files) VALUES (?,?,?,?,?)'
-  );
+  const indexText = options.deferKeywords ? undefined : keywordWriter(db);
   const usage = new Map<
     string,
     {
@@ -300,10 +305,15 @@ export function deriveHistory(
   const calls = new Map<string, Call>(),
     turns: Turn[] = [];
   const nativeTurns = new Map<string, Turn>();
-  let ordinal = 0,
+  let ordinal = resume?.ordinal ?? 0,
     messageIndex = 0,
     order = 0,
-    turn: Turn | undefined;
+    turn = resume?.turn;
+  if (turn) {
+    turns.push(turn);
+    if (turn.native) nativeTurns.set(turn.native, turn);
+    statement(db, 'DELETE FROM turns WHERE session_id=? AND ordinal=?').run(id, turn.ordinal);
+  }
   for (const row of rows) {
     const message = JSON.parse(String(row.data)) as ImportedMessage;
     prefix &&= row.ordinal === messageIndex++ && Boolean(options.indexed?.has(Number(row.rowid)));
@@ -314,7 +324,7 @@ export function deriveHistory(
     const prompt = !message.eventOnly && isUserMessage(message);
     if (prompt) {
       turn = {
-        ordinal: turns.length + 1,
+        ordinal: (turns.at(-1)?.ordinal ?? 0) + 1,
         prompt: message.id,
         native: message.turnID,
         inherited,
@@ -413,6 +423,7 @@ export function deriveHistory(
         if (item.kind === 'reasoning') turn.reasoning++;
       }
       if (item.kind === 'tool_call' || item.kind === 'tool_result') {
+        options.onTool?.(item);
         const key = item.callID ? `call:${item.callID}` : `event:${item.id}`;
         const entry = calls.get(key) ?? {
           id: item.id,
@@ -462,53 +473,9 @@ export function deriveHistory(
       )
     );
     turn = latestTurn;
-    if (options.indexed?.has(Number(row.rowid))) continue;
-    // Keyword index: full prompts, replies and paths; tool output capped per fragment.
-    // Text a harness injects (system messages, and tagged blocks such as reminders or
-    // tool results inside a user message) is indexed with tool output, so it ranks
-    // below the conversation. Index one message at a time, so a multi-GB session
-    // never becomes one JS string.
-    const index = { prompts: [] as string[], replies: [] as string[], tools: [] as string[], files: [] as string[] };
-    const parts: string[] = [];
-    const injected = message.role === 'system';
-    for (const fragment of message.fragments) {
-      const value = fragment.kind === 'Tool' ? fragment.text.slice(0, SEARCH_TOOL_CHARACTERS) : fragment.text;
-      if (!value.trim()) continue;
-      parts.push(value);
-      if (fragment.kind === 'File') index.files.push(value);
-      else if (injected || fragment.kind === 'Tool') index.tools.push(value);
-      else if (fragment.kind === 'Assistant') index.replies.push(value);
-      else {
-        const typed = withoutInjected(value, '\n').trim(), blocks = injectedBlocks(value);
-        if (typed) index.prompts.push(typed);
-        if (blocks.length) index.tools.push(blocks.join('\n'));
-      }
-    }
-    for (const tool of message.tools) {
-      parts.push(tool);
-      index.tools.push(tool);
-    }
-    for (const file of message.files) {
-      parts.push(file.path);
-      index.files.push(file.path);
-    }
-    for (const file of message.attachments || [])
-      if (file.name) {
-        parts.push(file.name);
-        index.files.push(file.name);
-      }
-    // FTS's unicode61 tokenizer does not perform the query parser's NFKD normalization.
-    if (parts.length) messageText.run(Number(row.rowid), normalize(parts.join('\n')));
-    if (Object.values(index).some(parts => parts.length))
-      fieldsText.run(
-        Number(row.rowid),
-        normalize(index.prompts.join('\n')),
-        normalize(index.replies.join('\n')),
-        normalize(index.tools.join('\n')),
-        normalize(index.files.join('\n'))
-      );
+    if (!options.indexed?.has(Number(row.rowid))) indexText?.(Number(row.rowid), message);
   }
-  writer?.finish(DERIVED_VERSION);
+  const partial = writer?.finish(options.deferKeywords ? KEYWORDS_PENDING : DERIVED_VERSION) ?? false;
   if (!writer)
     statement(db, 'UPDATE timeline_coverage SET derived_version=? WHERE session_id=?').run(DERIVED_VERSION, id);
 
@@ -519,6 +486,10 @@ export function deriveHistory(
   );
   const failures = new Map<number, number>(),
     toolsByTurn = new Map<number, number>();
+  if (resume?.turn) {
+    failures.set(resume.turn.ordinal, resume.failures);
+    toolsByTurn.set(resume.turn.ordinal, resume.tools);
+  }
   let todos: TodoItem[] | undefined,
     todoEvent: string | undefined,
     todoTime: number | null = null;
@@ -585,6 +556,7 @@ export function deriveHistory(
     cache_read, cache_write, reasoning, tool, input_includes_cache, output_includes_reasoning, cost, cost_estimated) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
   );
   const turnUsage = new Map<number, RecordedUsage[]>();
+  if (resume?.turn) turnUsage.set(resume.turn.ordinal, resume.usage);
   for (const [key, record] of usage) {
     const u = record.usage;
     usageRow.run(
@@ -610,8 +582,10 @@ export function deriveHistory(
       flag(u.costEstimated)
     );
     // Session-scope records are cumulative snapshots; only per-response usage adds up per turn.
-    if (u.scope === 'message' && record.turn !== null)
-      turnUsage.set(record.turn, [...(turnUsage.get(record.turn) ?? []), u]);
+    if (u.scope === 'message' && record.turn !== null) {
+      if (!turnUsage.has(record.turn)) turnUsage.set(record.turn, []);
+      turnUsage.get(record.turn)!.push(u);
+    }
   }
   const turnRow = statement(
     db,
@@ -648,6 +622,35 @@ export function deriveHistory(
     );
   }
   advanceKeywordRevision(db);
+  return { ordinal, turn, partial, tools: toolsByTurn.get(turn?.ordinal ?? 0) ?? 0,
+    failures: failures.get(turn?.ordinal ?? 0) ?? 0, usage: turnUsage.get(turn?.ordinal ?? 0) ?? [] } satisfies DerivationCursor;
+}
+
+/** Index one message at a time. Injected text ranks with tool output, below
+ * conversation text. Apply the same normalization as the query parser. */
+export function keywordWriter(db: DatabaseSync) {
+  const insert = statement(db, 'INSERT INTO search_sessions (rowid, prompts, replies, tools, files) VALUES (?,?,?,?,?)');
+  return (rowid: number, message: ImportedMessage) => {
+    const index = { prompts: [] as string[], replies: [] as string[], tools: [] as string[], files: [] as string[] };
+    for (const fragment of message.fragments) {
+      const value = fragment.kind === 'Tool' ? fragment.text.slice(0, SEARCH_TOOL_CHARACTERS) : fragment.text;
+      if (!value.trim()) continue;
+      if (fragment.kind === 'File') index.files.push(value);
+      else if (message.role === 'system' || fragment.kind === 'Tool') index.tools.push(value);
+      else if (fragment.kind === 'Assistant') index.replies.push(value);
+      else {
+        const typed = withoutInjected(value, '\n').trim(), blocks = injectedBlocks(value);
+        if (typed) index.prompts.push(typed);
+        if (blocks.length) index.tools.push(blocks.join('\n'));
+      }
+    }
+    for (const tool of message.tools) index.tools.push(tool);
+    for (const file of message.files) index.files.push(file.path);
+    for (const file of message.attachments || []) if (file.name) index.files.push(file.name);
+    if (Object.values(index).some(parts => parts.length))
+      insert.run(rowid, normalize(index.prompts.join('\n')), normalize(index.replies.join('\n')),
+        normalize(index.tools.join('\n')), normalize(index.files.join('\n')));
+  };
 }
 
 /** The source's own latest todo list. Undefined leaves the saved list; [] records an empty one. */

@@ -4,7 +4,7 @@ import { stat } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { resolve, extname, sep } from 'node:path';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { sessionGraphMiddleware, library } from './middleware';
+import { sessionGraphMiddleware, closeLibrary } from './middleware';
 
 const arg = (name: string) => { const at = process.argv.indexOf(name); return at >= 0 ? process.argv[at + 1] : undefined; };
 const assets = resolve(arg('--assets') || fileURLToPath(new URL('../dist', import.meta.url)));
@@ -44,7 +44,14 @@ server.listen(0, '127.0.0.1', () => {
   // This bootstrap URL is consumed by the native host/launcher, never logged to disk.
   process.stdout.write(JSON.stringify({ url: `http://127.0.0.1:${port}/__sessiongraph?token=${token}` }) + '\n');
 });
+let closing = false;
+const close = async () => {
+  if (closing) return;
+  closing = true;
+  server.close();
+  const deadline = setTimeout(() => process.exit(0), 3000);
+  try { await closeLibrary(); } finally { clearTimeout(deadline); process.exit(0); }
+};
 const parent = Number(arg('--parent-pid'));
-if (parent > 0) setInterval(() => { try { process.kill(parent, 0); } catch { process.exit(0); } }, 2000).unref();
-const close = () => { server.close(); try { const { background, semantic, history, store } = library(); background.close(); semantic.close(); history.close(); store.close(); } finally { process.exit(0); } };
+if (parent > 0) setInterval(() => { try { process.kill(parent, 0); } catch { void close(); } }, 2000).unref();
 process.on('SIGTERM', close); process.on('SIGINT', close);

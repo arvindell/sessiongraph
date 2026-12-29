@@ -1,5 +1,6 @@
-import { stat } from 'node:fs/promises';
-import type { Stats } from 'node:fs';
+import { open, stat } from 'node:fs/promises';
+import { constants, type Stats } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { join, sep } from 'node:path';
 import { addText, blankMessage, blankSession, digest, identity, project, toolText } from './common';
 import { readJSONL, transcriptFiles } from './jsonl';
@@ -9,6 +10,7 @@ import { sourceEnv, sourceHome, sourcePath } from '../source-paths';
 import { executionFields } from '../commit-extraction';
 import { messageMetadata, openAIUsage } from '../usage';
 import { recordedAttachments } from './attachments';
+import { cachedMetadata, rememberMetadata } from '../discovery-cache';
 
 const root = () => sourcePath('codex') || sourceEnv().CODEX_HOME || join(sourceHome(), '.codex');
 // The native session ID survives moves. The cache key must not survive
@@ -120,7 +122,7 @@ const previews = new Map<string, Candidate>();
 async function preview(path: string): Promise<Candidate | undefined> {
   const stats = await stat(path);
   const rev = revision(path, stats);
-  const cached = previews.get(path);
+  const cached = previews.get(path) ?? cachedMetadata<Candidate>('preview:1', path);
   if (cached?.revision === rev) return structuredClone(cached);
   const first = await readJSONL(path, 0, 2_000_000, 100);
   const meta = first.rows.find((r) => r.value.type === 'session_meta')?.value.payload;
@@ -147,6 +149,7 @@ async function preview(path: string): Promise<Candidate | undefined> {
   if (first.cursor !== undefined) session.model = 'Unknown model';
   if (previews.size >= 20_000) previews.delete(previews.keys().next().value!);
   previews.set(path, structuredClone(candidate));
+  rememberMetadata('preview:1', path, candidate);
   return candidate;
 }
 
@@ -154,6 +157,31 @@ export const codexAdapter: SessionAdapter = {
   id: 'codex', name: 'Codex', description: 'Local active and archived transcripts',
   capabilities: { history: true, forks: true, children: true, files: true },
   async detect() { try { return (await stat(root())).isDirectory(); } catch { return false; } },
+  async checkpoint(candidate, prior) {
+    const { path } = candidate.locator;
+    if (!path?.endsWith('.jsonl')) return false;
+    const file = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW || 0));
+    try {
+      const stats = await file.stat();
+      if (!stats.isFile() || revision(path, stats) !== candidate.revision || !stats.size) return false;
+      // A larger file with the same inode can still contain edits. Verify every
+      // previous byte and require a record boundary before resuming the parser.
+      const hash = createHash('sha256'), buffer = Buffer.allocUnsafe(Math.min(stats.size, 512 * 1024));
+      let offset = 0, verified = false, newline = false;
+      const prefix = prior && prior.bytes <= stats.size ? prior.bytes : 0;
+      while (offset < stats.size) {
+        const end = offset < prefix ? prefix : stats.size;
+        const { bytesRead } = await file.read(buffer, 0, Math.min(buffer.length, end - offset), offset);
+        if (!bytesRead) throw new Error('Transcript changed while verifying history.');
+        hash.update(buffer.subarray(0, bytesRead));
+        newline = buffer[bytesRead - 1] === 10;
+        offset += bytesRead;
+        if (offset === prefix) verified = newline && hash.copy().digest('hex') === prior?.digest;
+      }
+      if (newline) candidate.checkpoint = { bytes: offset, digest: hash.digest('hex') };
+      return verified && newline;
+    } finally { await file.close(); }
+  },
   async discover() {
     const found = new Map<string, Candidate>(), warnings: string[] = [];
     const names = await sessionNames();

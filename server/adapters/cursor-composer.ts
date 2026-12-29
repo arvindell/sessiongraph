@@ -10,6 +10,7 @@ import { iterate } from '../sqlite';
 import { HISTORY_RECORD_BYTES, HISTORY_SNAPSHOT_BYTES } from '../history-limits';
 import { tokenCount } from '../usage';
 import { todoInput } from '../todos';
+import { cachedMetadata, rememberMetadata } from '../discovery-cache';
 
 const MAX_VALUE = HISTORY_RECORD_BYTES, MAX_BUBBLE = HISTORY_RECORD_BYTES;
 function decode(value: unknown) {
@@ -22,12 +23,15 @@ function directory(raw: any): string {
 
 // Composer metadata is hundreds of MB of JSON in a large store. Rescan only
 // when the store's own file fingerprint changes, never on an unchanged sync.
-const discovered = new Map<string, { snapshot: string; result: { sessions: Candidate[]; warnings: string[] } }>();
+type ComposerPreview = { snapshot: string; result: { sessions: Candidate[]; warnings: string[] } };
+const discovered = new Map<string, ComposerPreview>();
 export function discoverComposers(path: string, workspace = '') {
-  const snapshot = sqliteRevision(path), key = `${path}\0${workspace}`, cached = discovered.get(key);
+  const snapshot = sqliteRevision(path), key = `${path}\0${workspace}`;
+  const cached = discovered.get(key) ?? cachedMetadata<ComposerPreview>('composer:1', key);
   if (cached?.snapshot === snapshot) return structuredClone(cached.result);
   const result = scanComposers(path, workspace, snapshot);
   discovered.set(key, { snapshot, result: structuredClone(result) });
+  if (!result.warnings.length) rememberMetadata('composer:1', key, { snapshot, result });
   return result;
 }
 

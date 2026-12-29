@@ -305,7 +305,8 @@ dialog p { font-size: 12px; line-height: 1.8; color: #92ad9e; margin: 18px 0; }
 html[data-density='compact'] .session-card { padding-block: 6px; }
 html[data-density='compact'] .session-title { -webkit-line-clamp: 1; }
 html[data-density='compact'] .list-date { padding-top: 12px; }
-html[data-motion='false'] *, html[data-motion='false'] *::before, html[data-motion='false'] *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
+/* A nonzero duration enables transitions on every property, including virtual row positions. */
+html[data-motion='false'] *, html[data-motion='false'] *::before, html[data-motion='false'] *::after { animation-duration: .01ms !important; transition: none !important; }
 
 .event-panel { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
 .event-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 10px 2px 18px; }
@@ -491,7 +492,7 @@ html[data-motion='false'] *, html[data-motion='false'] *::before, html[data-moti
   .sidebar { height: calc(100dvh - 100px); }
 }
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
+  *, *::before, *::after { animation-duration: .01ms !important; transition: none !important; }
 }
 
 /* Search is a separate, keyboard-first surface; it never relays typing to WebGL. */

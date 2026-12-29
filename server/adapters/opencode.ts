@@ -19,6 +19,7 @@ import { object, text, time, type Raw } from './local-files';
 import { openCodeV1Message } from './opencode-v1';
 import { iterate } from '../sqlite';
 import { HISTORY_RECORD_BYTES, HISTORY_SNAPSHOT_BYTES } from '../history-limits';
+import { cachedMetadata, rememberMetadata } from '../discovery-cache';
 
 export function openCodeMessage(raw: RawMessage, sessionID: string): ImportedMessage {
   const content = extractContent([raw], true), detail = summarizeMessages(sessionID, [raw], null);
@@ -35,7 +36,7 @@ export function openCodeMessage(raw: RawMessage, sessionID: string): ImportedMes
 const PAGE = 60;
 const PAGE_TARGET_BYTES = 8_000_000;
 const MAX_JSON = HISTORY_RECORD_BYTES;
-type Schema = { version: '1' | '2'; session: string; message: string; part?: string };
+type Schema = { version: '1' | '2'; session: string; message: string; part?: string; nullablePosition: boolean };
 const sessionFields = ['id', 'project_id', 'parent_id', 'fork_session_id', 'directory', 'title', 'time_created', 'time_updated', 'time_archived',
   'model', 'agent', 'cost', 'tokens_input', 'tokens_output', 'tokens_reasoning', 'tokens_cache_read', 'tokens_cache_write', 'idle_outcome',
   'fork_boundary', 'summary_additions', 'summary_deletions', 'summary_files'];
@@ -71,7 +72,9 @@ function schemas(db: DatabaseSync): Schema[] {
       const names = columns(db, part);
       if (['message_id', 'data', version === '2' ? 'ordinal' : 'id'].some(name => !names.has(name))) throw new Error('Unsupported OpenCode part schema.');
     } else if (version === '1') throw new Error('OpenCode V1 parts are unavailable.');
-    result.push({ version, session, message, part: hasTable(db, part) ? part : undefined });
+    const position = version === '2' ? 'seq' : 'time_created';
+    const nullablePosition = !db.prepare(`PRAGMA table_info("${message}")`).all().find(row => row.name === position)?.notnull;
+    result.push({ version, session, message, part: hasTable(db, part) ? part : undefined, nullablePosition });
   }
   if (!result.length) throw new Error('Unsupported OpenCode database schema.');
   snapshotSchemas.set(db, result);
@@ -129,7 +132,43 @@ function discoverDatabase(db: DatabaseSync, path: string, snapshot: string) {
     const todoColumns = hasTable(db, todoTable) ? columns(db, todoTable) : new Set<string>();
     const readTodos = ['session_id', 'content', 'status', 'position'].every(name => todoColumns.has(name));
     const revision = (nativeID: string) => schema.version === '2' && sequences?.has(nativeID) ? ['events', sequences.get(nativeID)] : ['content', ...content(nativeID)];
-    for (const row of historyRows(db, schema.session, sessionFields, undefined, 'id')) {
+    // Only V2 event projections have a reliable per-session sequence. Fork
+    // boundaries also depend on the parent; recheck them on each new snapshot.
+    type Saved = { stamp: string; candidate: Candidate };
+    const cache = schema.version === '2' && sequences;
+    const prior = cache ? new Map(cachedMetadata<[string, Saved][]>('events:9', path)) : undefined;
+    const stamps = new Map<string, string>(), changed: string[] = [];
+    const projectVersion = digest([Array.from(projects.keys()), todoTable, readTodos]);
+    // Todos and the session header can change without advancing the message
+    // sequence. Read the small projections together, including removed todos.
+    const plans = new Map<string, Raw[]>();
+    if (readTodos) for (const { session_id, ...todo } of historyRows(db, todoTable, ['session_id', 'content', 'status', 'priority'], undefined, 'position')) {
+      const id = text(session_id);
+      if (!plans.has(id)) plans.set(id, []);
+      plans.get(id)!.push(todo);
+    }
+    const available = columns(db, schema.session);
+    const fields = sessionFields.filter(name => available.has(name));
+    const header = fields.map(name => `CASE WHEN length(CAST("${name}" AS BLOB))>${MAX_JSON} THEN NULL ELSE "${name}" END AS "${name}"`);
+    if (cache) for (const row of iterate(db, `SELECT ${header.join(',')} FROM session_v2 ORDER BY id`)) {
+      const native = text(row.id), saved = prior?.get(native);
+      if (!native || native.length > 512) { errors.push('OpenCode: Skipped invalid session metadata.'); continue; }
+      const stamp = digest([projectVersion, cache.get(native), row, plans.get(native)]);
+      stamps.set(native, stamp);
+      if (!saved || saved.stamp !== stamp || !cache.has(native) || saved.candidate.session.forkID) {
+        changed.push(native);
+        continue;
+      }
+      const c = saved.candidate;
+      c.locator.snapshot = snapshot;
+      if (!projects.has(c.session.projectID)) {
+        const p = project('opencode', c.session.directory);
+        projects.set(p.id, p);
+      }
+      sessions.set(c.session.id, c);
+      seen.add(c.session.id);
+    }
+    for (const row of historyRows(db, schema.session, sessionFields, cache ? ['id', changed] : undefined, 'id')) {
       const nativeID = text(row.id), id = identity('opencode', nativeID);
       if (seen.has(id)) continue;
       seen.add(id);
@@ -164,8 +203,7 @@ function discoverDatabase(db: DatabaseSync, path: string, snapshot: string) {
         }
         const diff = { additions: tokenCount(row.summary_additions), deletions: tokenCount(row.summary_deletions), files: tokenCount(row.summary_files) };
         if (Object.values(diff).some(value => value !== null)) Object.assign(session, { diff });
-        const todos = readTodos
-          ? todoInput(JSON.stringify({ todos: [...historyRows(db, todoTable, ['content', 'status', 'priority'], ['session_id', nativeID], 'position')] }))?.items : undefined;
+        const todos = readTodos ? todoInput(JSON.stringify({ todos: plans.get(nativeID) ?? [] }))?.items : undefined;
         const boundary = object(optionalJSON(row.fork_boundary));
         let inheritedThrough: number | undefined;
         if (schema.version === '2' && row.fork_session_id && ['before', 'through'].includes(boundary.type) && text(boundary.messageID)) {
@@ -175,24 +213,42 @@ function discoverDatabase(db: DatabaseSync, path: string, snapshot: string) {
         const nativeProject = identity('opencode', text(row.project_id));
         const p = projects.get(nativeProject) || project('opencode', session.directory);
         session.projectID = p.id; projects.set(p.id, p);
-        sessions.set(id, { session, todos, revision: digest([9, schema.version, row, revision(nativeID), todos]),
+        const inputs = [9, schema.version, row, revision(nativeID), todos];
+        if (row.fork_session_id) inputs.push(inheritedThrough);
+        sessions.set(id, { session, todos, revision: digest(inputs),
           locator: { path, snapshot, version: schema.version, ...(inheritedThrough !== undefined ? { inheritedThrough: String(inheritedThrough), forkBoundary: JSON.stringify(boundary) } : {}) } });
       } catch { errors.push('OpenCode: Skipped unreadable session metadata.'); }
+    }
+    if (cache && !errors.length) {
+      const records = [...sessions.values()].map(c => [c.session.nativeID!, { candidate: c, stamp: stamps.get(c.session.nativeID!) }]);
+      if (changed.length || prior?.size !== records.length) rememberMetadata('events:9', path, records);
     }
   }
   return { sessions: [...sessions.values()], projects: [...projects.values()], warnings: [], errors };
 }
 
-/** Bound both individual JSON fields and aggregate payloads before parsing. */
-function payloadRows(db: DatabaseSync, query: string, values: (string | number)[], budget: { bytes: number; records: number }): Raw[] {
-  const result: Raw[] = [];
-  for (const row of iterate(db, query, ...values)) {
-    if (typeof row.data !== 'string') throw new Error('OpenCode history contains a missing or oversized JSON field (64 MB safety limit).');
-    budget.bytes += Buffer.byteLength(row.data); budget.records++;
-    if (budget.bytes > HISTORY_SNAPSHOT_BYTES) throw new Error('OpenCode history page exceeds the 512 MB safety limit.');
-    result.push(row);
-  }
-  return result;
+/** Fetch a page's related rows together. If a page has large outputs or
+ * attachments, switch to one message at a time to bound retained payloads. */
+function relatedRows(db: DatabaseSync, sql: string, args: string[], ids: string[]) {
+  const query = db.prepare(sql);
+  const read = (keys: string[], limit: number) => {
+    const rows = new Map<string, Raw[]>();
+    let bytes = 0;
+    for (const row of query.iterate(...args, JSON.stringify(keys))) {
+      bytes += typeof row.data === 'string' ? Buffer.byteLength(row.data) : row.data instanceof Uint8Array ? row.data.byteLength : 0;
+      if (bytes > limit) return;
+      const id = text(row.message_id);
+      if (!rows.has(id)) rows.set(id, []);
+      rows.get(id)!.push(row);
+    }
+    return rows;
+  };
+  const batch = read(ids, PAGE_TARGET_BYTES);
+  return (id: string) => {
+    const result = batch ?? read([id], HISTORY_SNAPSHOT_BYTES);
+    if (!result) throw new Error('OpenCode history page exceeds the 512 MB safety limit.');
+    return result.get(id) ?? [];
+  };
 }
 
 export const opencodeAdapter: SessionAdapter = {
@@ -217,34 +273,57 @@ export const opencodeAdapter: SessionAdapter = {
     return { sessions: [...sessions.values()], projects: [...projects.values()], warnings: [], errors: [...new Set(errors)] };
   },
   async read(candidate, cursor) {
-    if (cursor && (!/^[1-9]\d*$/.test(cursor) || !Number.isSafeInteger(Number(cursor)))) throw new Error('Invalid OpenCode history cursor.');
-    const offset = Number(cursor || 0);
+    const boundary = cursor && /^(null|-?\d+):([\s\S]+)$/.exec(cursor);
+    if (cursor && (!boundary || boundary[1] !== 'null' && !Number.isSafeInteger(Number(boundary[1])))) throw new Error('Invalid OpenCode history cursor.');
     return withLargeSqliteSnapshot(candidate.locator.path, db => {
       const schema = schemas(db).find(value => value.version === candidate.locator.version);
       if (!schema) throw new Error('OpenCode history schema changed.');
       const data = `CASE WHEN length(CAST(data AS BLOB))<=${MAX_JSON} THEN data END AS data`;
       const messages: ImportedMessage[] = [];
-      const attachments = hasTable(db, 'blob_ref') && hasTable(db, 'blob') ? db.prepare(`SELECT b.hash, b.mime, b.bytes,
-        ${candidate.storeAttachments ? `CASE WHEN b.bytes<=${MAX_JSON} THEN b.data END` : 'NULL'} AS data
-        FROM blob_ref r JOIN blob b ON b.hash=r.hash WHERE r.session_id=? AND r.message_id=? ORDER BY r.seq, b.hash`) : undefined;
-      let bytes = 0, more = false;
+      const position = schema.version === '2' ? 'seq' : 'time_created';
+      // SQLite sorts missing positions last, but a tuple comparison with
+      // NULL never succeeds. Older exports can have an entire untimed tail.
+      const after = !boundary ? '' : boundary[1] === 'null' ? `AND ${position} IS NULL AND id < ?`
+        : `AND ((${position}, id) < (?, ?)${schema.nullablePosition ? ` OR ${position} IS NULL` : ''})`;
+      const params = !boundary ? [] : boundary[1] === 'null' ? [boundary[2]] : [Number(boundary[1]), boundary[2]];
+      let bytes = 0, more = false, last: string | undefined;
+      const page: Raw[] = [];
       for (const row of iterate(db, `SELECT id, time_created, ${schema.version === '2' ? 'type, seq' : 'NULL AS type'}, ${data}
-        FROM "${schema.message}" WHERE session_id=? ORDER BY ${schema.version === '2' ? 'seq DESC, id DESC' : 'time_created DESC, id DESC'} LIMIT ${PAGE + 1} OFFSET ?`,
-      candidate.session.nativeID!, offset)) {
-        if (messages.length >= PAGE || bytes >= PAGE_TARGET_BYTES) { more = true; break; }
+        FROM "${schema.message}" WHERE session_id=? ${after}
+        ORDER BY ${position} DESC, id DESC LIMIT ${PAGE + 1}`,
+      candidate.session.nativeID!, ...params)) {
+        if (page.length >= PAGE || bytes >= PAGE_TARGET_BYTES) { more = true; break; }
         if (typeof row.data !== 'string') throw new Error('OpenCode history contains a missing or oversized JSON field (64 MB safety limit).');
-        const budget = { bytes: Buffer.byteLength(row.data), records: 1 };
+        page.push(row);
+        bytes += Buffer.byteLength(row.data);
+      }
+      const ids = page.map(row => text(row.id));
+      const attachments = hasTable(db, 'blob_ref') && hasTable(db, 'blob') ? relatedRows(db, `SELECT r.message_id, b.hash, b.mime, b.bytes,
+        ${candidate.storeAttachments ? `CASE WHEN b.bytes<=${MAX_JSON} THEN b.data END` : 'NULL'} AS data
+        FROM blob_ref r JOIN blob b ON b.hash=r.hash WHERE r.session_id=? AND r.message_id IN (SELECT value FROM json_each(?))
+        ORDER BY r.message_id,r.seq,b.hash`, [candidate.session.nativeID!], ids) : undefined;
+      const order = schema.version === '2' ? 'ordinal' : 'id';
+      const readParts = schema.part && relatedRows(db, `SELECT message_id,${order},${data} FROM "${schema.part}"
+        WHERE message_id IN (SELECT value FROM json_each(?)) ORDER BY message_id,${order}`, [], ids);
+      bytes = 0;
+      for (const row of page) {
+        if (bytes >= PAGE_TARGET_BYTES) { more = true; break; }
+        const budget = { bytes: Buffer.byteLength(row.data) };
         const body = object(sqliteJSON(row.data));
         if (schema.version === '1' && !['user', 'assistant'].includes(body.role)) throw new Error('Unsupported OpenCode V1 message.');
         if (schema.version === '2' && !text(row.type)) throw new Error('Missing OpenCode message type.');
-        const parts = schema.part ? payloadRows(db, `SELECT ${schema.version === '2' ? 'ordinal' : 'id'}, ${data} FROM "${schema.part}" WHERE message_id=? ORDER BY ${schema.version === '2' ? 'ordinal' : 'id'}`,
-          [text(row.id)], budget).map(part => ({ ...object(sqliteJSON(part.data)), ...(schema.version === '1' ? { id: part.id } : {}) })) : [];
+        const parts = readParts ? readParts(text(row.id)).map(part => {
+          if (typeof part.data !== 'string') throw new Error('OpenCode history contains a missing or oversized JSON field (64 MB safety limit).');
+          budget.bytes += Buffer.byteLength(part.data);
+          if (budget.bytes > HISTORY_SNAPSHOT_BYTES) throw new Error('OpenCode history page exceeds the 512 MB safety limit.');
+          return { ...object(sqliteJSON(part.data)), ...(schema.version === '1' ? { id: part.id } : {}) };
+        }) : [];
         const raw = schema.version === '1' ? openCodeV1Message(body, parts)
           : { ...body, type: row.type, content: [...parts, ...(Array.isArray(body.content) ? body.content : [])] };
         const message = openCodeMessage({ ...raw, id: text(row.id), time: { ...object(raw.time), created: time(raw.time?.created) || time(row.time_created) } } as RawMessage, candidate.session.id);
         if (candidate.locator.inheritedThrough !== undefined && typeof row.seq === 'number') message.inherited = row.seq <= Number(candidate.locator.inheritedThrough);
         if (attachments) {
-          const refs = attachments.all(candidate.session.nativeID!, message.id);
+          const refs = attachments(message.id);
           for (const ref of refs) {
             if (ref.data instanceof Uint8Array) budget.bytes += ref.data.byteLength;
             if (budget.bytes > HISTORY_SNAPSHOT_BYTES) throw new Error('OpenCode attachments exceed the 512 MB page safety limit.');
@@ -261,9 +340,10 @@ export const opencodeAdapter: SessionAdapter = {
           candidate.session.provider = message.metadata?.provider || candidate.session.provider;
         }
         messages.push(message);
+        last = `${row[position]}:${row.id}`;
         bytes += budget.bytes;
       }
-      return { messages, cursor: more ? String(offset + messages.length) : undefined };
+      return { messages, cursor: more ? last : undefined };
     }, candidate.locator.snapshot);
   },
 };

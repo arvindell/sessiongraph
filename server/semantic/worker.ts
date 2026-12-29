@@ -4,9 +4,10 @@ import { join } from 'node:path';
 import * as ort from 'onnxruntime-web';
 import { Tokenizer } from '@huggingface/tokenizers';
 import { MODEL } from './model';
-import { kmeans, nearestTopic, normalize, similarPairs, topicLabels } from './vectors';
+import { kmeans, nearestTopic, normalize, topicLabels } from './vectors';
+import { acceleratedPairs } from './accelerate';
 
-/** Local inference only: reads verified model files and returns vectors. No I/O beyond the model directory. */
+/** Local inference uses verified model files. Pair screening can use the bundled macOS helper. */
 export type WorkerRequest =
   | { type: 'embed'; id: number; texts: string[] }
   | { type: 'cluster'; id: number; vectors: Float32Array; dimensions: number; clustered: Uint8Array; texts: string[]; k: number; previous: Float32Array }
@@ -77,9 +78,7 @@ async function handle(request: WorkerRequest) {
       const vectors = await embed(request.texts);
       parentPort!.postMessage({ id: request.id, type: 'embedded', vectors } satisfies WorkerResponse, [vectors.buffer]);
     } else if (request.type === 'pairs') {
-      const rows = request.vectors.length / request.dimensions;
-      const vectors = Array.from({ length: rows }, (_, i) => request.vectors.subarray(i * request.dimensions, (i + 1) * request.dimensions));
-      const pairs = Float32Array.from(similarPairs(vectors, request.threshold, request.perNode).flat());
+      const pairs = Float32Array.from(acceleratedPairs(request.vectors, request.dimensions, request.threshold, request.perNode).flat());
       parentPort!.postMessage({ id: request.id, type: 'paired', pairs } satisfies WorkerResponse, [pairs.buffer]);
     } else {
       const result = cluster(request);

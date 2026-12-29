@@ -68,8 +68,7 @@ test('search cursors reject ranking changes from another connection backfilling 
   let reader: LibraryService | undefined;
   try {
     for (const name of ['a', 'b', 'c']) save(store, name, 'needle');
-    for (const table of ['search_sessions', 'search_messages'])
-      store.db.prepare(`DELETE FROM ${table} WHERE rowid IN (SELECT rowid FROM messages WHERE session_id=?)`).run('codex:a');
+    store.db.prepare('DELETE FROM search_sessions WHERE rowid IN (SELECT rowid FROM messages WHERE session_id=?)').run('codex:a');
     store.db.prepare('UPDATE timeline_coverage SET derived_version=NULL WHERE session_id=?').run('codex:a');
     reader = new LibraryService(new SessionGraphStore(store.path), []);
     reader.store.db.exec('PRAGMA query_only=ON');
@@ -130,7 +129,7 @@ test('queued backfill rechecks concurrent indexing and deletion, then picks up n
     writer.db.prepare('UPDATE timeline_coverage SET derived_version=NULL WHERE session_id=?').run(first);
     while (store.deriveStale()) { /* Drain cached work and refill from persisted coverage. */ }
     assert.deepEqual(store.derivedStatus(), { indexed: 139, total: 139 });
-    assert.equal(store.db.prepare("SELECT count(*) AS n FROM search_messages WHERE search_messages MATCH 'saved'").get()!.n, 139);
+    assert.equal(store.db.prepare("SELECT count(*) AS n FROM search_sessions WHERE search_sessions MATCH 'saved'").get()!.n, 139);
     assert.deepEqual(store.db.prepare('PRAGMA foreign_key_check').all(), []);
   } finally { writer.close(); store.close(); await rm(directory, { recursive: true, force: true }); }
 });

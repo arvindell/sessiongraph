@@ -3,9 +3,10 @@ import { BackgroundCloud } from './background-cloud';
 import type { Importer } from './importer';
 import type { Transport } from './cloud-sync';
 import { LibraryError } from './library-query';
+import { storageFailure } from './local-errors';
 import { activeLease } from './sync-lease';
 
-const CHECK_MS = 2_000, REFRESH_MS = 60_000, STREAM_MS = 5_000;
+const CHECK_MS = 2_000, REFRESH_MS = 60_000, STREAM_MS = 5_000, RECONCILE_MS = 15 * 60_000;
 interface Lease { owner: string; pid: number; at: number }
 
 /** Shared by the desktop/browser backend and `ssg watch`. File stats include
@@ -19,6 +20,7 @@ export class BackgroundSync {
   private markers = new Map<string, string>();
   private selection?: string;
   private fullAt = 0;
+  private reconcileAt = 0;
   private streamAt = 0;
   private cloud: BackgroundCloud;
   constructor(private importer: Importer, private options: {
@@ -47,16 +49,22 @@ export class BackgroundSync {
       }
     }
     const next = JSON.stringify({ owner: this.owner, pid: process.pid, at: now });
-    return store.db.prepare(`INSERT INTO settings VALUES ('backgroundOwner', ?)
+    return store.withoutWaiting(() => store.db.prepare(`INSERT INTO settings VALUES ('backgroundOwner', ?)
       ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value=?`)
-      .run(next, JSON.stringify(lease) ?? null).changes === 1;
+      .run(next, JSON.stringify(lease) ?? null).changes === 1);
   }
 
   private release() {
     const { store } = this.importer;
     this.selection = undefined;
     this.cloud.stop();
-    if (store.db.isOpen) store.db.prepare("DELETE FROM settings WHERE key='backgroundOwner' AND json_extract(value,'$.owner')=?").run(this.owner);
+    if (!store.db.isOpen) return;
+    try {
+      store.withoutWaiting(() => store.db.prepare("DELETE FROM settings WHERE key='backgroundOwner' AND json_extract(value,'$.owner')=?").run(this.owner));
+    } catch (error) {
+      // A lease held during a long write expires on its own after shutdown.
+      if (storageFailure(error)?.code !== 'LIBRARY_BUSY') throw error;
+    }
   }
 
   check() {
@@ -93,7 +101,8 @@ export class BackgroundSync {
       }
       // Keep linked streaming histories together, then start their upload
       // before waiting for slower, periodic filesystem discovery.
-      const live = selected.filter(id => streaming.has(id) && (full || markers.has(id) && markers.get(id) !== this.markers.get(id)));
+      const reconcile = this.selection !== key || now >= this.reconcileAt;
+      const live = selected.filter(id => streaming.has(id) && (reconcile || markers.has(id) && markers.get(id) !== this.markers.get(id)));
       const periodic = full ? selected.filter(id => !streaming.has(id)) : [];
       for (const ids of [live, periodic]) {
         if (!ids.length) continue;
@@ -124,6 +133,7 @@ export class BackgroundSync {
         this.options.progress?.(`Imported ${status.imported}; unchanged ${status.unchanged}; failed ${status.failed}.`);
       }
       this.selection = key;
+      if (reconcile) this.reconcileAt = (this.options.now?.() ?? Date.now()) + RECONCILE_MS;
       if (full) this.fullAt = (this.options.now?.() ?? Date.now()) + REFRESH_MS;
     }
     if (this.claim(this.options.now?.() ?? Date.now())) this.cloud.check();

@@ -13,12 +13,13 @@ import { fingerprint, invalid, LibraryError, localPath, page, pagination, relati
 import { LibraryCatalog } from './library-catalog';
 import { summarize } from './library-stats';
 import { readRelationships } from './session-relationships';
-import { databaseGeneration, statement } from './session-rows';
+import { statement } from './session-rows';
+import { revision } from './checkpoints';
 import type { SemanticHit } from '../src/search/types';
 import { parseQuery, semanticEligible } from '../src/search/engine';
 import { SemanticService, type SemanticOptions } from './semantic/service';
 import { searchLibrary } from './search-index';
-import { DERIVED_VERSION, SEARCH_TOOL_CHARACTERS } from './history-derive';
+import { DERIVED_VERSION, KEYWORDS_PENDING, SEARCH_TOOL_CHARACTERS } from './history-derive';
 import { readCommits } from './commit-store';
 import { MAX_SESSION_RECORDS } from './history-limits';
 import { findPurgeHandoffs, removePurgeHandoffs } from './purge-handoffs';
@@ -76,7 +77,8 @@ export class LibraryService {
   }
   private libraryCache?: LibraryCatalog;
   private library() {
-    const generation = databaseGeneration(this.store.db);
+    // Date-filtered selections also depend on message timestamps.
+    const generation = `${revision(this.store.db, 'catalog')}:${revision(this.store.db, 'owners')}`;
     if (this.libraryCache?.generation !== generation) {
       this.libraryCache = new LibraryCatalog(this.store.db, generation, this.store.setting<string>('libraryID'));
     }
@@ -256,7 +258,7 @@ export class LibraryService {
       if (this.store.importActive()) throw new LibraryError('IMPORT_BUSY', 'An import is running. Retry when it finishes.');
       // Counts scan coverage, so progress is bounded independently of session size.
       if (options.progress && performance.now() - reportedAt >= 500) { options.progress(this.store.derivedStatus()); reportedAt = performance.now(); }
-      if (!this.store.deriveStale()) break;
+      if (!this.store.indexNext()) break;
       await yieldToIO();
     }
     const status = this.store.derivedStatus();
@@ -277,12 +279,17 @@ export class LibraryService {
     const usage = this.store.db.prepare('SELECT count(*) AS blobs, coalesce(sum(bytes),0) AS bytes FROM blobs').get()!;
     return { store: this.store.storesAttachments(), blobs: Number(usage.blobs), bytes: Number(usage.bytes) };
   }
-  /** The app's search dialog: visible sessions, optionally limited to the current view. */
-  async searchView(query: string, options: { ids?: string[]; limit?: number; mode?: 'hybrid' | 'keyword' } = {}) {
+  /** Share the app's warmed query engine. The read worker only ranks saved vectors. */
+  async viewQueryVector(query: string, mode?: 'hybrid' | 'keyword') {
     if (query.length > 300) invalid('Search query must contain at most 300 characters.');
     const plan = parseQuery(query);
-    const semantic = options.mode === 'hybrid' && semanticEligible(plan) && this.semantic.ready() ? await this.semantic.search(plan.query) : undefined;
+    return mode === 'hybrid' && semanticEligible(plan) ? await this.semantic.queryVector(plan.query) ?? null : null;
+  }
+  /** The app's search dialog: visible sessions, optionally limited to the current view. */
+  async searchView(query: string, options: { ids?: string[]; limit?: number; mode?: 'hybrid' | 'keyword' } = {}, prepared?: Float32Array | null) {
+    const vector = prepared === undefined ? await this.viewQueryVector(query, options.mode) : prepared;
     return this.snapshot(() => {
+      const semantic = vector && this.semantic.ready() ? this.semantic.rankQuery(vector) : undefined;
       const library = this.library(), scope = options.ids ? new Set(options.ids) : undefined;
       const sessions = scope ? library.visible.filter(s => scope.has(s.id)) : library.visible;
       const started = performance.now(), result = searchLibrary(this.store.db, { query, sessions, projects: library.projects, limit: options.limit ?? 80, semantic });
@@ -350,7 +357,8 @@ export class LibraryService {
   }
   private pageCache?: { generation: string; pages: Map<string, ReturnType<LibraryService['agentResult']>> };
   private agentPages() {
-    const generation = databaseGeneration(this.store.db);
+    const generation = JSON.stringify([revision(this.store.db, 'catalog'), revision(this.store.db, 'owners'), revision(this.store.db, 'vectors'),
+      this.store.setting('keywordRevision'), this.store.setting('indexEpoch')]);
     if (generation !== this.pageCache?.generation) this.pageCache = { generation, pages: new Map() };
     return this.pageCache.pages;
   }
@@ -411,7 +419,7 @@ export class LibraryService {
       files.set(path, { path, changes: (previous?.changes ?? 0) + Number(row.steps), evidence: previous?.evidence === 'snapshot' ? 'snapshot' : String(row.source), event: String(row.event_id), at: utc(Number(row.time)) });
     }
     const items = [...files.values()].sort((a, b) => b.changes - a.changes || a.path.localeCompare(b.path));
-    const pending = coverage?.derived_version !== DERIVED_VERSION;
+    const pending = coverage?.derived_version !== DERIVED_VERSION && coverage?.derived_version !== KEYWORDS_PENDING;
     return { ...page(items, fingerprint(['files', session.id, coverage?.revision ?? null, pending]), options),
       ...(pending ? { partial: true, note: 'This session is still being indexed; file changes may be missing.' } : {}) };
   }

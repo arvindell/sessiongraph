@@ -249,7 +249,7 @@ test('derived facts and the keyword index rebuild from saved history, and identi
   const store = new SessionGraphStore(':memory:');
   try {
     const c = { session: blankSession('test', 'id'), revision: 'r1', locator: {} }, prompt = (text: string) => [{ ...blankMessage('m', 1, 'user'), fragments: [{ kind: 'You' as const, text, time: 1 }] }];
-    const matches = (text: string) => Number(store.db.prepare('SELECT count(*) AS n FROM search_messages WHERE search_messages MATCH ?').get(text)!.n);
+    const matches = (text: string) => Number(store.db.prepare('SELECT count(*) AS n FROM search_sessions WHERE search_sessions MATCH ?').get(text)!.n);
     store.upsert(c); store.replace(c, prompt('alpha'), false);
     assert.deepEqual(store.derivedStatus(), { indexed: 1, total: 1 }); assert.equal(matches('alpha'), 1);
     store.rebuildDerived(); assert.deepEqual(store.derivedStatus(), { indexed: 0, total: 1 });
@@ -278,12 +278,10 @@ test('streaming edits retain indexed messages and remove stale terms, variants a
     store.replace({ ...c, revision: 'r2' }, [first, prompt('edit', 'finished')], false);
     assert.equal(store.db.prepare('SELECT count(*) n FROM message_variants').get()!.n, 0);
     assert.equal(store.db.prepare('SELECT count(*) n FROM turns').get()!.n, 2);
-    for (const table of ['search_sessions', 'search_messages']) {
-      const count = (q: string) => store.db.prepare(`SELECT count(*) n FROM ${table} WHERE ${table} MATCH ?`).get(q)!.n;
-      assert.equal(count('anchor'), 1);
-      assert.equal(count('obsolete OR draft OR variant'), 0);
-      assert.equal(count('finished'), 1);
-    }
+    const count = (q: string) => store.db.prepare('SELECT count(*) n FROM search_sessions WHERE search_sessions MATCH ?').get(q)!.n;
+    assert.equal(count('anchor'), 1);
+    assert.equal(count('obsolete OR draft OR variant'), 0);
+    assert.equal(count('finished'), 1);
   } finally { store.close(); }
 });
 

@@ -15,6 +15,7 @@ import type { SessionStoreEntry } from '@anthropic-ai/claude-agent-sdk';
 import { anthropicUsage, messageMetadata, summarizeUsage } from '../usage';
 import { activeClaudeHome, claudeLocations, type ClaudeLocations } from './claude-locations';
 import { recordedAttachments } from './attachments';
+import { cachedMetadata, rememberMetadata } from '../discovery-cache';
 
 // Keep only edit paths across pages. The shared locator survives representation wrappers;
 // its weak key isolates concurrent imports and releases state with the candidate.
@@ -72,7 +73,8 @@ const context = new AsyncLocalStorage<ClaudeLocations & { activeHome: string }>(
 const homes = () => context.getStore()?.homes || [];
 const activeHome = () => context.getStore()?.activeHome || activeClaudeHome();
 // Keep only small metadata, never a library of parsed transcript contents.
-const metadata = new Map<string, { revision: string; info?: SDKSessionInfo; partial: boolean }>();
+type TranscriptPreview = { revision: string; info?: SDKSessionInfo; partial: boolean };
+const metadata = new Map<string, TranscriptPreview>();
 const sdkClaudeAdapter: SessionAdapter = {
   id: 'claude-code', name: 'Claude Code', description: 'Local CLI and VS Code history · projects and subagent transcripts',
   capabilities: { history: true, forks: true, children: true, files: true },
@@ -100,10 +102,11 @@ const sdkClaudeAdapter: SessionAdapter = {
       let info, rev;
       try {
         rev = await revision(file.path);
-        let cached = metadata.get(file.path);
+        let cached = metadata.get(file.path) ?? cachedMetadata<TranscriptPreview>('transcript:1', file.path);
         if (!cached || cached.revision !== rev) {
           const transcript = await claudeTranscript(file.path, rev);
           cached = { revision: rev, info: claudeTranscriptInfo(transcript, id), partial: transcript.partial };
+          rememberMetadata('transcript:1', file.path, cached);
           if (metadata.size >= 20_000) metadata.delete(metadata.keys().next().value!);
           metadata.set(file.path, cached);
         }

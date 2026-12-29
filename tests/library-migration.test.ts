@@ -75,7 +75,7 @@ async function v10Library() {
   project.run('edge:unreadable', 'edge', '{');
   db.exec(`DROP TABLE sessions; ALTER TABLE legacy_sessions RENAME TO sessions; CREATE INDEX sessions_source ON sessions(source);
     DROP TABLE projects; ALTER TABLE legacy_projects RENAME TO projects; DROP TABLE linked_sessions; DROP TABLE project_worktrees;
-    DROP TRIGGER search_sessions_delete; DROP TRIGGER search_messages_delete; DROP TABLE search_terms; DROP TABLE search_sessions; DROP TABLE search_messages;
+    DROP TRIGGER search_sessions_delete; DROP TABLE search_terms; DROP TABLE search_sessions;
     DROP TABLE message_facts; DROP TABLE usage_records; DROP TABLE tool_calls; DROP TABLE file_changes; DROP TABLE turns; DROP TABLE todos; DROP TABLE attachments; DROP TABLE blobs;
     ALTER TABLE timeline_coverage DROP COLUMN derived_version;
     CREATE TABLE search_cache (id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE, data TEXT NOT NULL, characters INTEGER NOT NULL DEFAULT 0);
@@ -91,7 +91,7 @@ test('v10 libraries become relational without losing a session field, project, o
   try {
     let store = new SessionGraphStore(path);
     const db = store.db;
-    assert.equal(db.prepare('PRAGMA user_version').get()!.user_version, 12);
+    assert.equal(db.prepare('PRAGMA user_version').get()!.user_version, 13);
     assert.equal(columns(db, 'sessions').includes('metadata'), false);
     assert.equal(columns(db, 'projects').includes('data'), false);
     assert.equal(db.prepare('PRAGMA foreign_keys').get()!.foreign_keys, 1, 'foreign keys are restored after the upgrade');
@@ -104,7 +104,7 @@ test('v10 libraries become relational without losing a session field, project, o
     assert.equal(store.deriveStale(100), seeded.length);
     assert.deepEqual(store.derivedStatus(), { indexed: seeded.length, total: seeded.length });
     assert.equal(Number(db.prepare('SELECT count(*) AS n FROM turns').get()!.n), seeded.length, 'each seeded session has one prompt');
-    assert.equal(Number(db.prepare("SELECT count(*) AS n FROM search_messages WHERE search_messages MATCH 'synthetic'").get()!.n), seeded.length * 2);
+    assert.equal(Number(db.prepare("SELECT count(*) AS n FROM search_sessions WHERE search_sessions MATCH 'synthetic'").get()!.n), seeded.length * 2);
     for (const session of sessions) assert.deepEqual(store.getSession(session.id), session);
     assert.deepEqual(store.getSession(seeded[3].session.id)!.linkedSessionIDs, [seeded[1].session.id, seeded[0].session.id], 'link order is kept');
     assert.equal(store.revision(seeded[0].session.id), 'r0');
@@ -179,7 +179,7 @@ test('a failed upgrade rolls back to the intact v10 library and succeeds on the 
 test('new libraries start relational, and purge previews use the project index', () => {
   const store = new SessionGraphStore(':memory:');
   try {
-    assert.equal(store.db.prepare('PRAGMA user_version').get()!.user_version, 12);
+    assert.equal(store.db.prepare('PRAGMA user_version').get()!.user_version, 13);
     assert.equal(legacyColumns(store.db), false);
     const plan = store.db.prepare('EXPLAIN QUERY PLAN SELECT 1 FROM projects WHERE NOT EXISTS (SELECT 1 FROM sessions WHERE sessions.project_id=projects.id)').all().map((row) => String(row.detail)).join(' ');
     assert.match(plan, /sessions_project/);
@@ -212,7 +212,7 @@ test('CLI index migrates a selected v10 library, finishes indexing, and is repea
       assert.deepEqual(counts(store.db), children);
       assert.deepEqual(store.db.prepare('PRAGMA foreign_key_check').all(), []);
       assert.equal(store.db.prepare('PRAGMA integrity_check').get()!.integrity_check, 'ok');
-      assert.equal(Number(store.db.prepare("SELECT count(*) AS n FROM search_messages WHERE search_messages MATCH 'synthetic'").get()!.n), seeded.length * 2);
+      assert.equal(Number(store.db.prepare("SELECT count(*) AS n FROM search_sessions WHERE search_sessions MATCH 'synthetic'").get()!.n), seeded.length * 2);
       revision = store.setting('keywordRevision');
     } finally { store.close(); }
     const second = await run();

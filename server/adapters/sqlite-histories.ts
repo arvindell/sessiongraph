@@ -7,6 +7,7 @@ import { expandHistory } from './compressed';
 import { iterate } from '../sqlite';
 import type { Candidate, SessionAdapter } from './types';
 import { HISTORY_RECORD_BYTES, HISTORY_SNAPSHOT_BYTES } from '../history-limits';
+import { cachedMetadata, rememberMetadata } from '../discovery-cache';
 
 // Parsers are synchronous; nested part/IR queries share one session budget.
 let budget: { bytes: number; records: number } | undefined;
@@ -38,7 +39,7 @@ export function columns(db: DatabaseSync, table: string): Set<string> {
 }
 
 /** Iterate discovery metadata without buffering or budgeting the entire library. */
-export function* historyRows(db: DatabaseSync, table: string, fields: string[], filter?: [string, SQLInputValue], order?: string, limit?: number): Generator<Raw> {
+export function* historyRows(db: DatabaseSync, table: string, fields: string[], filter?: [string, SQLInputValue | string[]], order?: string, limit?: number): Generator<Raw> {
   const available = columns(db, table);
   for (const name of [...fields, ...(filter ? [filter[0]] : []), ...(order ? [order] : [])]) if (!/^[a-zA-Z_][\w]*$/.test(name)) throw new Error('Invalid history column.');
   if (filter && !available.has(filter[0])) throw new Error('Unsupported history relation.');
@@ -49,9 +50,10 @@ export function* historyRows(db: DatabaseSync, table: string, fields: string[], 
     ? `CASE WHEN ${size(f)}<=${HISTORY_RECORD_BYTES} THEN CASE WHEN typeof("${f}")='text' THEN CAST("${f}" AS BLOB) ELSE "${f}" END END AS "${f}", typeof("${f}")='text' AS "__sessiongraph_text_${f}"`
     : `NULL AS "${f}"`).join(',');
   const oversized = fields.filter(f => available.has(f)).map(f => `COALESCE(${size(f)},0)>${HISTORY_RECORD_BYTES}`).join(' OR ') || '0';
-  const query = `SELECT ${select}, (${oversized}) AS __sessiongraph_oversized FROM "${table}"${filter ? ` WHERE "${filter[0]}"=?` : ''}${order && available.has(order) ? ` ORDER BY "${order}"` : ''}${limit === undefined ? '' : ` LIMIT ${limit + 1}`}`;
+  const where = filter ? ` WHERE "${filter[0]}" ${Array.isArray(filter[1]) ? 'IN (SELECT value FROM json_each(?))' : '= ?'}` : '';
+  const query = `SELECT ${select}, (${oversized}) AS __sessiongraph_oversized FROM "${table}"${where}${order && available.has(order) ? ` ORDER BY "${order}"` : ''}${limit === undefined ? '' : ` LIMIT ${limit + 1}`}`;
   let count = 0;
-  for (const row of iterate(db, query, ...(filter ? [filter[1]] : []))) {
+  for (const row of iterate(db, query, ...(filter ? [Array.isArray(filter[1]) ? JSON.stringify(filter[1]) : filter[1]] : []))) {
     if (row.__sessiongraph_oversized) throw new Error('History field exceeds the 64 MB safety limit.');
     delete row.__sessiongraph_oversized;
     for (const field of fields) {
@@ -102,7 +104,8 @@ export interface DatabaseHarness {
 }
 
 export function sqliteHistoryAdapter(source: DatabaseHarness): SessionAdapter {
-  const metadata = new Map<string, { revision: string; candidates: Candidate[]; blocked: string[]; errors: string[] }>();
+  type Preview = { revision: string; candidates: Candidate[]; blocked: string[]; errors: string[] };
+  const metadata = new Map<string, Preview>();
   return {
     id: source.id, name: source.name, description: source.description || 'Local session database',
     capabilities: { history: source.history !== false, forks: false, children: false, files: false },
@@ -112,7 +115,7 @@ export function sqliteHistoryAdapter(source: DatabaseHarness): SessionAdapter {
       for (const path of await source.paths()) {
         try {
           const snapshot = sqliteRevision(path), rev = digest([source.version || 2, source.id, snapshot]);
-          let cached = metadata.get(path);
+          let cached = metadata.get(path) ?? cachedMetadata<Preview>('sqlite:1', path);
           if (!cached || cached.revision !== rev) {
             cached = withSqliteSnapshot(path, db => {
               const table = typeof source.table === 'string' ? source.table : source.table(db);
@@ -148,6 +151,7 @@ export function sqliteHistoryAdapter(source: DatabaseHarness): SessionAdapter {
               return { revision: rev, candidates: found, blocked, errors };
             }, snapshot);
             metadata.set(path, cached);
+            if (!cached.errors.length) rememberMetadata('sqlite:1', path, cached);
           }
           errors.push(...cached.errors); blocked.push(...cached.blocked);
           for (const c of cached.candidates) {

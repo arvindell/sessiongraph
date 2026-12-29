@@ -17,7 +17,7 @@ import { playbackTokens } from './playback-tokens';
 import { PLAYBACK_DURATION, PLAYBACK_ORBIT_DURATION, PLAYBACK_END_HOLD, playbackDate, playbackSessions, timelineBuckets } from '@sessiongraph/core/playback';
 import { playbackControls } from '@sessiongraph/core/playback-controls';
 import { sourceName, sourceIcon } from '@sessiongraph/core/sources';
-import { sessionMatchesSource } from './session-links';
+import { sessionMatchesSource, sessionsInView } from './session-links';
 import { DEFAULT_PREFERENCES, loadPreferences, savePreferences, normalizePreferences, motionEnabled, PREFERENCES_KEY, type Preferences } from '@sessiongraph/core/preferences';
 import { createSettings } from './settings';
 import { InteractionAudio } from '@sessiongraph/core/audio';
@@ -445,16 +445,48 @@ async function enrichCheckouts(snapshot: SessionGraphData) {
     performance.mark('sessiongraph:checkouts-ready');
   } catch { /* Keep directory grouping until the next refresh. */ }
 }
+let loadID = 0;
+// Give the first list a paint before compiling shaders. With a preview this
+// can overlap the catalog request, without starting WebGL on incomplete data.
+function afterListPaint() {
+  return new Promise<void>(resolve => requestAnimationFrame(() => window.setTimeout(resolve, 0)));
+}
 async function load(background = false) {
+  const request = ++loadID;
   if (!data && !libraryOpening.open) libraryOpening.showModal();
   const refresh = $<HTMLButtonElement>('#refresh');
   refresh.disabled = true;
   refresh.classList.add('spinning');
   try {
     const preferenceRevision = settingsSaver?.revision;
-    const next = await fetchJSON<SessionGraphData>('/api/sessiongraph?checkouts=defer', undefined, 'Could not load the library.');
+    const base = '/api/sessiongraph?checkouts=defer';
+    const query = data?.catalogRevision ? `&since=${encodeURIComponent(data.catalogRevision)}` : !data && !selectedID ? '&initial' : '';
+    let next = await fetchJSON<SessionGraphData>(base + query, undefined, 'Could not load the library.');
+    if (request !== loadID) return;
+    let previewPaint: Promise<void> | undefined;
+    if (next.previewTotal !== undefined) {
+      const full = fetchJSON<SessionGraphData>(base, undefined, 'Could not load the library.');
+      sessionsByID = new Map(next.sessions.map(s => [s.id, s]));
+      filteredIDs = new Set(sessionsByID.keys());
+      sortedSessions = next.sessions;
+      renderList();
+      $('#list-count').textContent = count(next.previewTotal);
+      libraryOpening.close();
+      performance.mark('sessiongraph:preview-ready');
+      previewPaint = afterListPaint();
+      next = await full;
+      if (request !== loadID) return;
+    }
     if (!data) performance.mark('sessiongraph:library-ready');
     for (const session of next.sessions) session.checkout = checkouts.get(session.directory);
+    const unchanged = Boolean(data && next.catalogRevision && next.catalogRevision === data.catalogRevision);
+    if (unchanged) {
+      next.sessions = data!.sessions; next.projects = data!.projects;
+    } else if (next.sessionOrder) {
+      const changes = new Map(next.sessions.map(s => [s.id, s]));
+      next.sessions = next.sessionOrder.map(id => changes.get(id) ?? sessionsByID.get(id)!);
+      delete next.sessionOrder;
+    }
     libraryOpening.close();
     const previous = data, previousSelected = selectedID ? sessionsByID.get(selectedID) : undefined;
     const preserve = Boolean(previous && graph.nodes.length);
@@ -479,11 +511,9 @@ async function load(background = false) {
     if (!background && data.onboarding && !onboardingStarted) openOnboarding();
     if (!data.onboarding && !sceneScheduled) {
       sceneScheduled = true;
-      // Let the session list paint before allocating WebGL and compiling shaders.
-      requestAnimationFrame(() => { window.setTimeout(() => void initializeScene(), 0); });
+      void (previewPaint ?? afterListPaint()).then(initializeScene);
     }
-    if (previous && preferences.grouping === graphGrouping && JSON.stringify(previous.sessions) === JSON.stringify(next.sessions) && JSON.stringify(previous.projects) === JSON.stringify(next.projects)) {
-      next.sessions = previous.sessions;
+    if (unchanged && preferences.grouping === graphGrouping && previous?.onboarding === next.onboarding) {
       if (!sceneLoading) void enrichCheckouts(next);
       renderGraphMessage(); return;
     }
@@ -518,6 +548,7 @@ async function load(background = false) {
     else emptyInspector();
     if (!background && data.warnings.length) showToast(data.warnings.join(' '));
   } catch (error) {
+    if (request !== loadID) return;
     const message = error instanceof LocalApiError ? error.message : 'Could not load the library.';
     if (background && data) { $('.connection').title = message; return; }
     $('#connection-label').textContent = 'Connection unavailable';
@@ -527,12 +558,18 @@ async function load(background = false) {
     const versionMismatch = error instanceof LocalApiError && error.code === 'LIBRARY_VERSION';
     $('#graph-message').innerHTML = `${icon('terminal')}<h3>Local library unavailable</h3><p role="alert">${escape(message)}</p>${versionMismatch ? '' : `<button class="primary-button" id="retry">Retry ${icon('arrow-right')}</button>`}`;
     $('#retry')?.addEventListener('click', () => { void load().then(checkAutoImport); });
-    if (!data) { $('#session-list').innerHTML = '<p class="empty-list">Your sessions will appear here once connected.</p>'; $('#list-count').textContent = 'Offline'; }
+    if (!data) {
+      sessionsByID.clear(); filteredIDs.clear(); sortedSessions = [];
+      renderList();
+      $('#list-count').textContent = 'Offline';
+    }
     refreshIcons();
   } finally {
-    libraryOpening.close();
-    refresh.disabled = false;
-    refresh.classList.remove('spinning');
+    if (request === loadID) {
+      libraryOpening.close();
+      refresh.disabled = false;
+      refresh.classList.remove('spinning');
+    }
   }
 }
 
@@ -548,16 +585,12 @@ function updateDirectories() {
 let graphGrouping: Preferences['grouping'] | undefined;
 function updateFilters(fit = false, preserve = false) {
   if (!data) return;
+  const replacingPreview = graphGrouping === undefined && sortedSessions.length > 0;
   if (graphGrouping !== preferences.grouping) { fit = true; preserve = false; }
   graphGrouping = preferences.grouping;
   if (!preserve) { stopPlayback(); playback = 1; }
   const focused = document.activeElement?.closest<HTMLElement>('[data-session]')?.dataset.session;
-  const { min, max } = viewDateBounds(currentView());
-  filtered = data.sessions.filter((s) =>
-    sessionMatchesSource(s, sourceID) && (!projectID || s.projectID === projectID) && (!directory || s.directory === directory) &&
-    (includeChildren || !s.parentID || Boolean(s.forkID)) && (includeArchived || !s.archived) &&
-    s.created >= min && s.created <= max,
-  );
+  filtered = sessionsInView(data.sessions, currentView());
   sortedSessions = [...filtered].sort((a, b) => sessionEnd(b) - sessionEnd(a));
   filteredIDs = new Set(filtered.map((s) => s.id));
   sessionSearch.setScope(filtered.map((s) => s.id));
@@ -573,8 +606,8 @@ function updateFilters(fit = false, preserve = false) {
     button.classList.toggle('active', active);
     button.setAttribute('aria-pressed', String(active));
   });
-  renderList(preserve);
-  if (preserve && focused) sessionList.getElement(sessionRows.get(focused)!)?.focus({ preventScroll: true });
+  renderList(preserve || replacingPreview);
+  if ((preserve || replacingPreview) && focused) sessionList.getElement(sessionRows.get(focused)!)?.focus({ preventScroll: true });
   renderHistogram();
   if (selectedID && !filtered.some((s) => s.id === selectedID)) clearSelection();
   if (selectedID && selectedTimeline) scene?.setEvents(selectedTimeline.items);
@@ -980,6 +1013,14 @@ async function loadFiles(id: string) {
 function selectSession(id: string) {
   const session = sessionsByID.get(id);
   if (!session) return;
+  // A preview card is selectable while the full catalog is still in flight.
+  // Resolve its project and relationships once that response arrives.
+  if (!data) {
+    const previous = selectedID;
+    selectedID = id;
+    updateListSelection(previous);
+    return;
+  }
   closeSimilarity();
   const previous = selectedID;
   eventExplorer.close(); eventHover.clear();

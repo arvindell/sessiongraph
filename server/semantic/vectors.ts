@@ -27,8 +27,12 @@ export function similarPairs(vectors: Float32Array[], threshold: number, perNode
     const score = dot(vectors[i], vectors[j]);
     if (score >= threshold) candidates.push([i, j, score]);
   }
+  return selectPairs(candidates, vectors.length, perNode);
+}
+
+export function selectPairs(candidates: [number, number, number][], count: number, perNode: number) {
   candidates.sort((a, b) => b[2] - a[2]);
-  const used = new Uint16Array(vectors.length), pairs: [number, number, number][] = [];
+  const used = new Uint16Array(count), pairs: [number, number, number][] = [];
   for (const pair of candidates) if (used[pair[0]] < perNode && used[pair[1]] < perNode) { used[pair[0]]++; used[pair[1]]++; pairs.push(pair); }
   return pairs;
 }

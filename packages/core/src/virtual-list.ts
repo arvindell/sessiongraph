@@ -115,7 +115,9 @@ export class VirtualList<T> {
   };
 
   private reveal(index: number) {
-    const top = this.heights.offset(index), bottom = this.heights.offset(index + 1);
+    // Leave space for the keyboard focus outline and round away from clipping
+    // when fractional row heights meet whole-pixel scroll positions.
+    const top = Math.floor(this.heights.offset(index)) - 5, bottom = Math.ceil(this.heights.offset(index + 1)) + 5;
     if (top < this.viewport.scrollTop) this.viewport.scrollTop = top;
     else if (bottom > this.viewport.scrollTop + this.viewport.clientHeight) this.viewport.scrollTop = bottom - this.viewport.clientHeight;
   }

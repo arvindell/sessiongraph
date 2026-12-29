@@ -14,6 +14,7 @@ import { iterate } from '../sqlite';
 import { HISTORY_RECORD_BYTES } from '../history-limits';
 import { columns } from './sqlite-histories';
 import { recordedAttachments } from './attachments';
+import { cachedMetadata, rememberMetadata } from '../discovery-cache';
 
 type Row = Record<string, unknown>;
 const SOURCE = 't3-code';
@@ -71,6 +72,24 @@ function aggregates(db: DatabaseSync, table: string, ids: string[], preferred = 
   if (!hasTable(db, table)) return new Map();
   const names = columns(db, table);
   const latest = names.has(preferred) ? preferred : 'updated_at';
+  const counts = 'orchestration_v2_projection_thread_item_counts';
+  if (table === 'orchestration_v2_projection_turn_items' && latest === 'ordinal' && hasTable(db, counts)) {
+    const fields = columns(db, counts);
+    if (fields.has('thread_id') && fields.has('item_count')) {
+      // Probe the end of each thread index. Missing counters on partially
+      // migrated databases must not turn a populated thread into an empty one.
+      const probe = db.prepare(`SELECT (SELECT item_count FROM ${counts} WHERE thread_id=?) AS n,
+        (SELECT ordinal FROM ${table} WHERE thread_id=? ORDER BY ordinal DESC LIMIT 1) AS latest`);
+      const missing: string[] = [];
+      for (const id of ids) {
+        const row = probe.get(id, id)!;
+        if (row.latest === null) continue;
+        if (Number.isSafeInteger(row.n) && Number(row.n) > 0) result.set(id, [Number(row.n), String(row.latest)]);
+        else missing.push(id);
+      }
+      ids = missing;
+    }
+  }
   for (const batch of batches(ids)) {
     const placeholders = batch.map(() => '?').join(',');
     for (const row of db.prepare(`SELECT thread_id, COUNT(*) AS n, CAST(MAX(${latest}) AS TEXT) AS latest FROM ${table} WHERE thread_id IN (${placeholders}) GROUP BY thread_id`).all(...batch))
@@ -132,6 +151,32 @@ function pullRequests(db: DatabaseSync) {
   };
 }
 
+/** Only reuse the message aggregate when both the indexed event sequence and
+ * the projection markers match. Provider and PR tables have independent writes. */
+function messageCounts(db: DatabaseSync, path: string, threads: Row[], items: Map<string, [number, string]>) {
+  const events = 'orchestration_v2_events', messages = 'orchestration_v2_projection_messages';
+  const ids = threads.map(row => string(row.thread_id));
+  if (!hasTable(db, events) || !hasTable(db, messages) ||
+      !db.prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND tbl_name=? AND name=?").get(events, `${events}_thread_sequence_idx`))
+    return aggregates(db, messages, ids, 'created_at');
+  type Entry = { marker: string; count?: [number, string] };
+  const saved = new Map(cachedMetadata<[string, Entry][]>('messages:1', path));
+  const newest = db.prepare(`SELECT sequence FROM ${events} WHERE thread_id=? ORDER BY sequence DESC LIMIT 1`);
+  const next = new Map<string, Entry>(), changed: string[] = [];
+  for (const row of threads) {
+    const id = string(row.thread_id), sequence = newest.get(id)?.sequence;
+    const marker = JSON.stringify([sequence, row.updated_at, items.get(id)]);
+    const prior = saved.get(id);
+    if (sequence != null && prior?.marker === marker) next.set(id, prior);
+    else { changed.push(id); next.set(id, { marker }); }
+  }
+  const counts = aggregates(db, messages, changed, 'created_at');
+  for (const id of changed) next.get(id)!.count = counts.get(id);
+  if (changed.length || saved.size !== next.size) rememberMetadata('messages:1', path, [...next]);
+  for (const [id, entry] of next) if (entry.count) counts.set(id, entry.count);
+  return counts;
+}
+
 function discoverV2(db: DatabaseSync, path: string, databaseRevision: string) {
   if (!hasTable(db, 'orchestration_v2_projection_threads') || !hasTable(db, 'orchestration_v2_projection_turn_items')) throw new Error('Unsupported T3 Code database schema.');
   const selected = db.prepare(`SELECT thread_id, project_id, substr(title,1,300) AS title, default_provider, created_at, updated_at, archived_at,
@@ -147,8 +192,8 @@ function discoverV2(db: DatabaseSync, path: string, databaseRevision: string) {
   // as every message, item, and run event, including in-place item updates.
   // Counts and the newest position (read from the thread indexes, never the
   // large payload rows) also catch inserts and deletions.
-  const counts = aggregates(db, 'orchestration_v2_projection_messages', ids, 'created_at');
   const items = aggregates(db, 'orchestration_v2_projection_turn_items', ids, 'ordinal');
+  const counts = messageCounts(db, path, selected, items);
   const providers = linkedSessions(db, ids);
   const sessions: Candidate[] = [], projects = new Map<string, ReturnType<typeof project>>(), warnings: string[] = [];
   if (!providers) warnings.push('T3 Code provider links are unavailable. Previously recorded links are retained.');

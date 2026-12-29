@@ -7,6 +7,7 @@ import { createHash as hash } from 'node:crypto';
 import type { ContentPage } from '../src/search/types';
 import type { Candidate, ImportedAttachment, ImportedMessage } from './adapters/types';
 import { databasePath } from './config';
+import { advanceSearchUpgrade, searchUpgradePending, upgradeCheckpoints } from './checkpoints';
 import { pinSourceRoots } from './source-paths';
 import { activitySQL, isUserMessage, messageTime } from './activity';
 import { EVENT_SCHEMA, MESSAGE_TIME_INDEX, writeEvents, readEvents, readEventMarkers } from './event-store';
@@ -15,18 +16,33 @@ import { normalizeViewState } from '@sessiongraph/core/view-state';
 import { visibleSessions } from '../src/session-links';
 import { fingerprint, pageLimit, pageOffset, nextCursor, LibraryError, type PageOptions } from './library-query';
 import { storageFailure } from './local-errors';
-import { COMMIT_SCHEMA, writeCommits, readCommits, pendingCommits } from './commit-store';
+import { COMMIT_SCHEMA, commitWriter, readCommits, pendingCommits } from './commit-store';
 import { COMMIT_EXTRACTOR_VERSION } from './commit-extraction';
 import { IMPORT_METADATA_VERSION, mergeUsage, summarizeUsage, tokenCount } from './usage';
+import { isTodoTool } from './todos';
 import { iterate } from './sqlite';
 import { promptsFrom, vectorsMatch } from './semantic/text';
 import { LIBRARY_INDEXES, LIBRARY_TABLES, SESSION_V12_COLUMNS, convertLegacyLibrary, legacyLibrary, readProjects, readSession, readSessions, sessionUnchanged, statement, writeProject, writeSession } from './session-rows';
-import { DERIVED_INDEXES, DERIVED_TABLES, DERIVED_VERSION, advanceKeywordRevision, deriveHistory, writeNativeTodos } from './history-derive';
+import { DERIVED_INDEXES, DERIVED_TABLES, DERIVED_VERSION, KEYWORDS_PENDING, advanceKeywordRevision, deriveHistory, keywordWriter, writeNativeTodos, type DerivationCursor } from './history-derive';
 
 /** Bump when normalized events or other history-derived rows change shape. */
 const HISTORY_REVISION_VERSION = 3;
 /** Schema version in PRAGMA user_version. Older apps refuse newer libraries instead of misreading them. */
-const LIBRARY_VERSION = 12;
+const LIBRARY_VERSION = 13;
+interface AppendState {
+  checkpoint: NonNullable<Candidate['checkpoint']>;
+  context: string;
+  count: number;
+  chain: string;
+  cursor: DerivationCursor;
+  usage: Pick<ImportedMessage, 'id' | 'role' | 'usage'>[];
+  model: string;
+  executionCwd?: string;
+  turnID?: string;
+}
+function historyContext(s: Session, partial: boolean, reverse: boolean) {
+  return JSON.stringify([HISTORY_REVISION_VERSION, IMPORT_METADATA_VERSION, COMMIT_EXTRACTOR_VERSION, reverse, partial, s.source, s.created, s.forkID ?? null]);
+}
 
 /**
  * Bounds fragment text for one read page. Prompts and replies are capped per fragment and never spend
@@ -58,12 +74,15 @@ export class SessionGraphStore {
   private owner?: string;
   private derivedQueue: string[] = [];
   readonly db: DatabaseSync;
-  constructor(readonly path = databasePath(), options: { readOnly?: boolean } = {}) {
+  constructor(readonly path = databasePath(), options: { readOnly?: boolean; importOwner?: string } = {}) {
+    this.owner = options.importOwner;
     let db: DatabaseSync | undefined;
     try {
       if (!options.readOnly && path !== ':memory:') mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
       this.db = db = new DatabaseSync(path, { readOnly: options.readOnly ?? false });
-      this.db.exec('PRAGMA busy_timeout=5000;');
+      // Keep a bounded working set of freshly written pages for derivation.
+      // SQLite allocates the page cache on demand, per connection.
+      this.db.exec('PRAGMA busy_timeout=5000; PRAGMA cache_size=-32768;');
       const version = Number(this.db.prepare('PRAGMA user_version').get()!.user_version);
       if (version > LIBRARY_VERSION) throw new LibraryError('LIBRARY_VERSION', 'This library requires a newer version of SessionGraph.');
       if (options.readOnly) {
@@ -71,7 +90,9 @@ export class SessionGraphStore {
         return;
       }
       if (path !== ':memory:') chmodSync(path, 0o600);
-      this.db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;');
+      // Set temp_store once. Reassigning it drops all staging tables and
+      // invalidates prepared statements on every session.
+      this.db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA temp_store=FILE;');
       this.initialize(version);
     } catch (error) {
       try { db?.close(); } catch { /* Preserve the opening error. */ }
@@ -197,6 +218,7 @@ export class SessionGraphStore {
       if (/no such module: fts5/.test(String((error as Error).message))) throw new LibraryError('RUNTIME', 'SessionGraph needs Node.js 24 or later (SQLite full-text search).');
       throw error;
     }
+    if (version < 13) upgradeCheckpoints(this.db);
     if (!this.setting('libraryID')) this.setting('libraryID', randomUUID());
     // An interrupted import never exposes staged/half-replaced messages.
   }
@@ -266,9 +288,12 @@ export class SessionGraphStore {
       this.setting('sourcePaths', Object.fromEntries(Object.entries(this.setting<Record<string, string>>('sourcePaths') || {}).filter(([source]) => !sources.includes(source))));
       // Foreign keys cascade to messages, events, coverage, commits, PRs, derived facts and embeddings;
       // triggers remove keyword index rows. Attachment bytes go once nothing references them.
+      this.db.exec('DROP TABLE IF EXISTS search_messages');
       this.db.prepare(`DELETE FROM sessions WHERE source IN (${selected})`).run(ids);
       this.db.prepare(`DELETE FROM projects WHERE ${orphanProjects}`).run(ids, ids);
       this.db.prepare(`DELETE FROM sources WHERE id IN (${selected})`).run(ids);
+      this.db.prepare(`DELETE FROM discovery_cache WHERE source IN (${selected})`).run(ids);
+      this.db.exec('DELETE FROM startup_view; DELETE FROM semantic_queue WHERE id NOT IN (SELECT id FROM sessions)');
       this.db.exec('DELETE FROM blobs WHERE NOT EXISTS (SELECT 1 FROM attachments WHERE attachments.sha256 = blobs.sha256)');
       if (deleted.messages) advanceKeywordRevision(this.db);
       // Reject in-flight handoffs read before the purge, even if an identical
@@ -294,7 +319,19 @@ export class SessionGraphStore {
       return true;
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }
   }
-  heartbeat() { if (this.owner) this.db.prepare('UPDATE import_lock SET heartbeat=? WHERE owner=?').run(Date.now(), this.owner); }
+  /** Optional work on the API connection must not stall requests behind the worker. */
+  withoutWaiting<T>(write: () => T) {
+    const timeout = Number(this.db.prepare('PRAGMA busy_timeout').get()!.timeout);
+    this.db.exec('PRAGMA busy_timeout=0');
+    try { return write(); } finally { this.db.exec(`PRAGMA busy_timeout=${timeout}`); }
+  }
+  heartbeat() {
+    if (this.owner) this.withoutWaiting(() => this.db.prepare('UPDATE import_lock SET heartbeat=? WHERE owner=?').run(Date.now(), this.owner!));
+  }
+  importOwner() {
+    if (!this.owner) throw new LibraryError('IMPORT_BUSY', 'An import lock is required.');
+    return this.owner;
+  }
   /** Fence resumed writers inside the same transaction as their durable writes.
    * Staging tables are connection-private and need no ownership checks. */
   beginImportWrite() {
@@ -305,12 +342,21 @@ export class SessionGraphStore {
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }
   }
   importWrite<T>(write: () => T) {
+    if (this.inBatch) return write();
     this.beginImportWrite();
     try {
       const result = write();
       this.db.exec('COMMIT');
       return result;
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+  }
+  private inBatch = false;
+  prepareBatch(candidates: Candidate[]) {
+    return this.importWrite(() => {
+      this.inBatch = true;
+      try { return candidates.map(candidate => this.prepareImport(candidate)); }
+      finally { this.inBatch = false; }
+    });
   }
   /** Any process holds a live import lock (heartbeats every 5 seconds). */
   importActive() { const lock = this.db.prepare('SELECT heartbeat FROM import_lock WHERE id=1').get(); return Boolean(lock && Date.now() - Number(lock.heartbeat) < 30_000); }
@@ -384,8 +430,14 @@ export class SessionGraphStore {
   }
   /** Connection-private, disk-backed staging: readers continue seeing the old snapshot.
    * Each page commits independently; a crash drops the TEMP table, not saved history. */
-  beginHistory() {
-    this.db.exec(`PRAGMA temp_store=FILE;
+  beginHistory(candidate?: Candidate, resume?: AppendState) {
+    this.staged = candidate ? {
+      hash: createHash('sha256').update(historyContext(candidate.session, false, candidate.session.source === 'opencode')),
+      context: historyContext(candidate.session, false, candidate.session.source === 'opencode'),
+      chain: candidate.checkpoint ? resume?.chain ?? fingerprint(historyContext(candidate.session, false, false)) : undefined,
+      count: resume?.count ?? 0, usage: [],
+    } : undefined;
+    this.db.exec(`
       CREATE TEMP TABLE IF NOT EXISTS staged_messages (
         id TEXT PRIMARY KEY, ordinal INTEGER NOT NULL, data TEXT NOT NULL, time REAL, is_user INTEGER NOT NULL);
       CREATE TEMP TABLE IF NOT EXISTS staged_variants (
@@ -395,6 +447,10 @@ export class SessionGraphStore {
       DELETE FROM staged_messages; DELETE FROM staged_variants; DELETE FROM staged_blobs;`);
     this.attachmentBytes = this.storesAttachments();
   }
+  private staged?: {
+    hash: ReturnType<typeof createHash>; context: string; chain?: string; count: number;
+    usage: Pick<ImportedMessage, 'id' | 'role' | 'usage'>[];
+  };
   private attachmentBytes = false;
   /** Attachment bytes are opt-in; metadata and hashes are always kept. */
   storesAttachments() { return this.setting<{ store?: boolean }>('attachments')?.store === true; }
@@ -413,7 +469,7 @@ export class SessionGraphStore {
     return { ...message, attachments };
   }
   stageHistory(messages: ImportedMessage[], offset: number, replaceDuplicates = false) {
-    const insert = this.db.prepare('INSERT INTO staged_messages VALUES (?,?,?,?,?)');
+    const insert = this.db.prepare('INSERT OR IGNORE INTO staged_messages VALUES (?,?,?,?,?)');
     const previous = this.db.prepare('SELECT data FROM staged_messages WHERE id=?');
     const update = this.db.prepare('UPDATE staged_messages SET data=? WHERE id=?');
     const replace = this.db.prepare('UPDATE staged_messages SET ordinal=?,data=?,time=?,is_user=? WHERE id=?');
@@ -425,8 +481,20 @@ export class SessionGraphStore {
       for (const source of messages) {
         const message = this.stageAttachments(source);
         if (!message.id) continue;
-        const row = previous.get(message.id);
-        if (row) {
+        const data = JSON.stringify(message), time = message.eventOnly ? null : messageTime(message.time), user = Number(isUserMessage(message));
+        if (insert.run(message.id, offset, data, time, user).changes) {
+          if (this.staged) {
+            const state = this.staged;
+            state.hash.update(JSON.stringify([message.id, offset, time, user])).update(data).update('\0');
+            if (state.chain) state.chain = createHash('sha256').update(state.chain).update(data).digest('base64url');
+            state.count++;
+            if (message.role === 'assistant' || message.usage) state.usage.push({ id: message.id, role: message.role, usage: message.usage });
+          }
+          offset++;
+        } else {
+          // Streaming duplicates can modify earlier rows and add variants.
+          this.staged = undefined;
+          const row = previous.get(message.id)!;
           const saved = JSON.parse(String(row.data)) as ImportedMessage;
           // Replays may add files to a previously text-only turn. Preserve the
           // primary snapshot's order, including intentional repeated attachments.
@@ -451,8 +519,6 @@ export class SessionGraphStore {
           if (message.usage) saved.usage = saved.usage ? mergeUsage(saved.usage, message.usage) : message.usage;
           if (message.metadata) saved.metadata = { ...saved.metadata, ...message.metadata };
           update.run(JSON.stringify(saved), message.id);
-        } else {
-          insert.run(message.id, offset++, JSON.stringify(message), message.eventOnly ? null : messageTime(message.time), Number(isUserMessage(message)));
         }
       }
       this.db.exec('COMMIT');
@@ -461,18 +527,91 @@ export class SessionGraphStore {
   }
   /** Empties staging without DDL: dropping the tables would expire every prepared statement on this connection. */
   discardHistory() {
+    this.staged = undefined;
     for (const { name } of this.db.prepare("SELECT name FROM temp.sqlite_master WHERE type='table' AND name IN ('staged_messages', 'staged_variants', 'staged_blobs')").all())
       this.db.exec(`DELETE FROM temp.${String(name)}`);
   }
-  finishHistory(candidate: Candidate, partial: boolean, note?: string, reverse = false) {
+  appendState(candidate: Candidate): AppendState | undefined {
+    const row = statement(this.db, `SELECT a.data FROM append_state a
+      JOIN sessions s ON s.id=a.session_id AND s.revision=a.revision
+      JOIN timeline_coverage c ON c.session_id=a.session_id
+      WHERE s.id=? AND s.coverage='complete' AND s.import_version=? AND c.derived_version=?`)
+      .get(candidate.session.id, IMPORT_METADATA_VERSION, DERIVED_VERSION);
+    if (!row) return;
+    const saved: AppendState = JSON.parse(String(row.data));
+    if (saved.context === historyContext(candidate.session, false, false)) return saved;
+  }
+  private saveAppendState(candidate: Candidate, cursor: DerivationCursor, partial: boolean) {
+    const { session, locator, checkpoint } = candidate;
+    statement(this.db, 'DELETE FROM append_state WHERE session_id=?').run(session.id);
+    if (!checkpoint || partial || !this.staged?.chain || this.staged.context !== historyContext(session, false, false)) return;
+    const { count, chain, context, usage } = this.staged;
+    const data = JSON.stringify({ checkpoint, context, chain, count, cursor, usage, model: session.model,
+      turnID: locator.turnID, executionCwd: locator.executionCwd } satisfies AppendState);
+    if (data.length <= 1_000_000) statement(this.db, 'INSERT INTO append_state VALUES (?,?,?)').run(session.id, candidate.revision, data);
+  }
+  /** Only append independent records. Reused identities, late results, and
+   * updates referring back to earlier turns need the complete ordered replay. */
+  finishAppend(candidate: Candidate, prior: AppendState) {
+    const { db, staged } = this, { id } = candidate.session;
+    const previous = this.getSession(id);
+    if (!previous || !staged?.chain || !this.commitsCurrent(id, previous) || !previous.coverage?.importedAt) return false;
+    if (statement(db, `SELECT 1 FROM staged_messages t WHERE EXISTS
+      (SELECT 1 FROM messages m WHERE m.session_id=? AND m.id=t.id) LIMIT 1`).get(id)) return false;
+    const turns = new Set([prior.cursor.turn?.native]);
+    for (const row of iterate(db, 'SELECT data FROM staged_messages ORDER BY ordinal')) {
+      const message: ImportedMessage = JSON.parse(String(row.data));
+      if (!message.events || message.attachments?.length) return false;
+      if (message.turnID && !turns.has(message.turnID)) {
+        if (!isUserMessage(message) && statement(db, 'SELECT 1 FROM turns WHERE session_id=? AND native_id=?').get(id, message.turnID)) return false;
+        turns.add(message.turnID);
+      }
+      if (message.usage && statement(db, 'SELECT 1 FROM usage_records WHERE session_id=? AND key=?')
+        .get(id, message.usage.scope === 'message' ? message.usage.id || message.id : message.id)) return false;
+      for (const event of message.events) {
+        if (event.kind !== 'tool_call' && event.kind !== 'tool_result') continue;
+        // Compare the same bounded call identity used by normalizedEvents.
+        if (isTodoTool(event.name) || event.callID && statement(db, 'SELECT 1 FROM timeline_items WHERE session_id=? AND call_id=?').get(id, String(event.callID).slice(0, 512))) return false;
+      }
+    }
+    staged.usage = prior.usage.concat(staged.usage);
+    const usage = summarizeUsage(candidate.session, staged.usage, false);
+    const changed = prior.count !== staged.count;
+    const s: Session = { ...candidate.session, usage, tokens: usage.total, cost: usage.cost, importVersion: IMPORT_METADATA_VERSION,
+      revision: candidate.revision, historyRevision: changed ? `append:${staged.chain}` : previous.historyRevision,
+      coverage: { history: 'complete', importedAt: Date.now() } };
+    this.importWrite(() => {
+      let cursor = prior.cursor;
+      const commits = commitWriter(db, s, previous.commits);
+      if (changed) {
+        db.prepare(`INSERT INTO messages (session_id,id,ordinal,data,time,is_user)
+          SELECT ?,id,ordinal+?,data,time,is_user FROM staged_messages ORDER BY ordinal`).run(id, prior.count);
+        cursor = deriveHistory(db, s, iterate(db, `SELECT rowid,ordinal,data FROM messages
+          WHERE session_id=? AND ordinal>=? ORDER BY ordinal`, id, prior.count), { events: true, resume: cursor, onTool: commits.add });
+      }
+      s.activity = changed ? db.prepare(activitySQL).get(id) as Session['activity'] : previous.activity;
+      s.commits = commits.finish();
+      if ((previous.title !== s.title || db.prepare('SELECT 1 FROM staged_messages WHERE is_user=1 LIMIT 1').get()) &&
+        !vectorsMatch(db, id, s.title, () => promptsFrom(iterate(db, 'SELECT data FROM messages WHERE session_id=? AND is_user=1 ORDER BY ordinal', id))))
+        db.prepare('DELETE FROM semantic_sessions WHERE session_id=?').run(id);
+      writeSession(db, s, candidate.locator, candidate.revision);
+      this.saveAppendState(candidate, cursor, false);
+    });
+    return true;
+  }
+  finishHistory(candidate: Candidate, partial: boolean, note?: string, reverse = false, deferKeywords = false) {
     // Only small usage projections enter memory, never all conversation payloads.
     // Native session totals need no message scan (important for multi-GB imports).
     const nativeUsage = candidate.session.usage?.source === 'session' && candidate.session.usage.total !== null || tokenCount(candidate.session.tokens) !== null;
-    const usageMessages = nativeUsage ? [] : this.db.prepare(`SELECT id, json_extract(data,'$.role') AS role,
+    const usageMessages = nativeUsage ? [] : this.staged ? (reverse ? this.staged.usage.toReversed() : this.staged.usage) : this.db.prepare(`SELECT id, json_extract(data,'$.role') AS role,
       json_extract(data,'$.usage') AS usage FROM staged_messages ORDER BY ordinal ${reverse ? 'DESC' : 'ASC'}`).all()
       .map(row => ({ id: row.id, role: row.role, usage: row.usage ? JSON.parse(String(row.usage)) : undefined }) as ImportedMessage);
     const usage = summarizeUsage(candidate.session, usageMessages, partial);
-    const historyRevision = this.stagedRevision(candidate, partial, reverse), previous = this.getSession(candidate.session.id);
+    const previous = this.getSession(candidate.session.id);
+    const context = historyContext(candidate.session, partial, reverse);
+    const historyRevision = this.staged?.context === context
+      ? this.staged.chain && previous?.historyRevision === `append:${this.staged.chain}` ? previous.historyRevision : this.staged.hash.digest('base64url')
+      : this.stagedRevision(candidate, partial, reverse);
     const s: Session = { ...candidate.session, tokens: usage.total, cost: usage.cost, usage, importVersion: IMPORT_METADATA_VERSION,
       linkedSessionIDs: candidate.session.linkedSessionIDs ?? previous?.linkedSessionIDs,
       revision: candidate.revision, historyRevision, coverage: { history: partial ? 'partial' : 'complete', note, importedAt: Date.now() } };
@@ -520,14 +659,17 @@ export class SessionGraphStore {
       this.db.prepare(`INSERT INTO message_variants (session_id,message_id,content_hash,ordinal,data)
         SELECT ?,message_id,content_hash,rowid,data FROM staged_variants`).run(s.id);
       // One pass writes events, derived facts and the keyword index from the saved messages.
-      deriveHistory(this.db, s, iterate(this.db, 'SELECT rowid, ordinal, data FROM messages WHERE session_id=? ORDER BY ordinal', s.id), { events: true, indexed });
+      const evidence = commitWriter(this.db, s);
+      const cursor = deriveHistory(this.db, s, iterate(this.db, 'SELECT rowid, ordinal, data FROM messages WHERE session_id=? ORDER BY ordinal', s.id),
+        { events: true, indexed, onTool: evidence.add, deferKeywords: deferKeywords && !current });
       this.db.exec(`INSERT OR IGNORE INTO blobs (sha256, mime, bytes, data, created) SELECT sha256, mime, bytes, data, ${Date.now()} FROM temp.staged_blobs`);
       const orphan = statement(this.db, 'DELETE FROM blobs WHERE sha256=? AND NOT EXISTS (SELECT 1 FROM attachments WHERE sha256=?)');
       for (const sha of replacedBlobs) orphan.run(sha, sha);
-      const commits = writeCommits(this.db, s);
+      const commits = evidence.finish();
       this.writePullRequests(s.id, candidate.pullRequests);
       const activity = this.db.prepare(activitySQL).get(s.id);
       writeSession(this.db, { ...s, activity: activity as Session['activity'], commits }, candidate.locator, candidate.revision);
+      this.saveAppendState(candidate, cursor, partial);
       writeNativeTodos(this.db, s.id, candidate.todos, s.updated || null);
       // Vectors derive only from the title and prompts; history-only changes keep them and the indexer re-keys them.
       if (!keepVectors) this.db.prepare('DELETE FROM semantic_sessions WHERE session_id=?').run(s.id);
@@ -543,7 +685,7 @@ export class SessionGraphStore {
   /** Everything the saved messages, events and commits are derived from. */
   private stagedRevision(candidate: Candidate, partial: boolean, reverse: boolean) {
     const s = candidate.session, hash = createHash('sha256');
-    hash.update(JSON.stringify([HISTORY_REVISION_VERSION, IMPORT_METADATA_VERSION, COMMIT_EXTRACTOR_VERSION, reverse, partial, s.source, s.created, s.forkID ?? null]));
+    hash.update(historyContext(s, partial, reverse));
     for (const row of iterate(this.db, 'SELECT id, ordinal, time, is_user, data FROM staged_messages ORDER BY ordinal'))
       hash.update(JSON.stringify([row.id, row.ordinal, row.time, row.is_user])).update(String(row.data)).update('\0');
     for (const row of iterate(this.db, 'SELECT message_id, content_hash, data FROM staged_variants ORDER BY message_id, content_hash'))
@@ -573,13 +715,15 @@ export class SessionGraphStore {
     const count = this.db.prepare('SELECT COUNT(*) AS n FROM sessions WHERE source=?').get(id)!;
     return { sessions: Number(count.n), lastImport: row?.last_import ? Number(row.last_import) : undefined, error: row?.error ? String(row.error) : undefined };
   }
-  library(sources: SourceStatus[], importing: boolean): SessionGraphData {
+  libraryHeader(sources: SourceStatus[], importing: boolean) {
     return { sourceID: this.setting('libraryID'), importRevision: this.setting('importRevision'), onboarding: this.setting('selected') === undefined, autoImport: this.autoImportEnabled(), sources, importing,
       preferences: this.setting<Preferences>('preferences') ? { ...normalizePreferences(this.setting('preferences')), autoImport: this.autoImportEnabled() } : undefined,
       viewState: normalizeViewState(this.setting('viewState')),
-      sessions: visibleSessions(readSessions(this.db)),
-      projects: readProjects(this.db), loadedAt: Date.now(), warnings: [],
+      loadedAt: Date.now(), warnings: [],
     };
+  }
+  library(sources: SourceStatus[], importing: boolean): SessionGraphData {
+    return { ...this.libraryHeader(sources, importing), sessions: visibleSessions(readSessions(this.db)), projects: readProjects(this.db) };
   }
   private messagePage(id: string, cursor = 0, limit = 60) {
     if (!this.getSession(id)) throw new Error('Session not imported.');
@@ -694,6 +838,12 @@ export class SessionGraphStore {
     const row = this.db.prepare('SELECT count(*) AS total, count(*) FILTER (WHERE derived_version IS ?) AS current FROM timeline_coverage').get(DERIVED_VERSION)!;
     return { indexed: Number(row.current), total: Number(row.total) };
   }
+  /** One background transaction; a migration step leaves session counts unchanged. */
+  indexNext() {
+    if (!searchUpgradePending(this.db)) return this.deriveStale();
+    advanceSearchUpgrade(this.db);
+    return 1;
+  }
   /**
    * Re-derive up to `limit` stale sessions from saved history, most recent first.
    * Each session commits alone, so imports and readers interleave. Sources are never read.
@@ -711,7 +861,13 @@ export class SessionGraphStore {
       try {
         const session = this.getSession(id), current = this.db.prepare('SELECT derived_version FROM timeline_coverage WHERE session_id=?').get(id);
         // Another connection may have re-imported or re-derived it meanwhile.
-        if (session && current && current.derived_version !== DERIVED_VERSION)
+        if (session && current?.derived_version === KEYWORDS_PENDING) {
+          const index = keywordWriter(this.db);
+          for (const row of iterate(this.db, 'SELECT rowid,data FROM messages WHERE session_id=? ORDER BY ordinal', id))
+            index(Number(row.rowid), JSON.parse(String(row.data)));
+          statement(this.db, 'UPDATE timeline_coverage SET derived_version=? WHERE session_id=?').run(DERIVED_VERSION, id);
+          advanceKeywordRevision(this.db);
+        } else if (session && current && current.derived_version !== DERIVED_VERSION)
           deriveHistory(this.db, session, iterate(this.db, 'SELECT rowid, ordinal, data FROM messages WHERE session_id=? ORDER BY ordinal', id), { events: false });
         this.db.exec('COMMIT');
       } catch (error) { this.db.exec('ROLLBACK'); throw error; }

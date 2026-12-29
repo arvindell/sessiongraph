@@ -33,19 +33,24 @@ export class WorkerEngine implements SemanticEngine {
     const worker = existsSync(fileURLToPath(bundled)) ? new Worker(bundled, { workerData })
       : new Worker(new URL('./worker-source.mjs', import.meta.url), { workerData });
     worker.on('message', (message: WorkerResponse) => {
+      if (this.worker !== worker) return;
       const request = this.pending.get(message.id);
       this.pending.delete(message.id);
       if (message.type === 'error') request?.reject(new Error(message.message)); else request?.resolve(message);
       this.settle();
     });
     const fail = (error: Error) => {
-      for (const request of this.pending.values()) request.reject(error);
-      this.pending.clear();
-      if (this.worker === worker) this.worker = undefined;
+      if (this.worker === worker) this.detach(error);
     };
     worker.on('error', fail);
     worker.on('exit', (code) => fail(new Error(`Semantic worker stopped (${code}).`)));
     return worker;
+  }
+  private detach(error: Error) {
+    clearTimeout(this.idle);
+    this.worker = undefined;
+    for (const request of this.pending.values()) request.reject(error);
+    this.pending.clear();
   }
   private settle() {
     if (this.pending.size) return;
@@ -87,9 +92,8 @@ export class WorkerEngine implements SemanticEngine {
     return Array.from({ length: response.pairs.length / 3 }, (_, i) => [response.pairs[i * 3], response.pairs[i * 3 + 1], response.pairs[i * 3 + 2]] as [number, number, number]);
   }
   close() {
-    clearTimeout(this.idle);
     const worker = this.worker;
-    this.worker = undefined;
+    this.detach(new Error('Semantic worker closed.'));
     void worker?.terminate();
   }
 }

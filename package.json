@@ -47,6 +47,7 @@
     "benchmark:navigation": "node scripts/benchmark-navigation.mjs",
     "benchmark:publishing": "tsx scripts/benchmark-publishing.ts",
     "benchmark:library": "tsx scripts/benchmark-library.ts",
+    "benchmark:refresh": "tsx scripts/benchmark-refresh.ts",
     "test:rendering": "node scripts/benchmark-rendering.mjs --verify",
     "test:navigation": "node scripts/benchmark-navigation.mjs --verify",
     "build": "tsc --noEmit && vite build --configLoader runner && node scripts/build-server.mjs",

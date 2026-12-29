@@ -59,6 +59,10 @@ export interface Project {
 }
 
 export interface SessionGraphData {
+  catalogRevision?: string;
+  previewTotal?: number;
+  /** On refresh, unchanged rows are referenced by ID in display order. */
+  sessionOrder?: string[];
   autoImport?: boolean;
   importRevision?: string;
   preferences?: import('./preferences').Preferences;

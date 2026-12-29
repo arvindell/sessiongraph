@@ -186,7 +186,7 @@ if (store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='search_sessions'")
   const library = store.library([], false);
   for (const query of ['refactor module', '"run the tests"', 'refactr', '"session 1234"']) metrics[`search:${query}`] = measure(`keyword: ${query}`,
     () => searchLibrary(store.db, { query, ...library, limit: 20 }));
-  metrics.derived = Object.fromEntries(['message_facts', 'turns', 'usage_records', 'search_messages'].map(table => [table, Number(store.db.prepare(`SELECT count(*) AS n FROM ${table}`).get()!.n)]));
+  metrics.derived = Object.fromEntries(['message_facts', 'turns', 'usage_records', 'search_sessions'].map(table => [table, Number(store.db.prepare(`SELECT count(*) AS n FROM ${table}`).get()!.n)]));
   metrics.derivedAggregates = measure('SQL: longest turn + usage by model', () => {
     store.db.prepare('SELECT session_id, active_ms FROM turns WHERE inherited=0 ORDER BY active_ms DESC LIMIT 1').get();
     store.db.prepare("SELECT model, sum(total) FROM usage_records WHERE scope='message' AND inherited=0 GROUP BY model").all();

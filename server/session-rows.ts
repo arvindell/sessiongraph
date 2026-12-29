@@ -245,13 +245,6 @@ export function statement(db: DatabaseSync, sql: string) {
   return prepared;
 }
 
-/** Connection-local cache invalidation: data_version tracks other writers, total_changes tracks ours. */
-export function databaseGeneration(db: DatabaseSync) {
-  const external = statement(db, 'PRAGMA data_version').get()!.data_version;
-  const local = statement(db, 'SELECT total_changes() AS n').get()!.n;
-  return `${external}:${local}`;
-}
-
 const writable = SESSION_COLUMNS.filter((column) => column !== 'revision');
 const insertSQL = (table: string, revision: boolean) => {
   const columns = revision ? [...writable, 'revision'] : writable;

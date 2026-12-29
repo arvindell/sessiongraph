@@ -111,6 +111,10 @@ export function makeGraph(sessions: Session[], projects: Project[], previous?: G
   const lanes: Lane[] = [];
   const nodes: GraphNode[] = [];
   const byID = new Map<string, Placement>();
+  const retained = new Map<Session, { node: GraphNode; key: string }>();
+  for (const lane of previous?.lanes ?? []) {
+    for (const node of lane.nodes) retained.set(node.session, { node, key: lane.key });
+  }
   sortedGroups.forEach(([key, group]) => {
     const index = slots.get(key)!;
     // The initially busiest directory is the central trunk. Imports retain
@@ -125,6 +129,13 @@ export function makeGraph(sessions: Session[], projects: Project[], previous?: G
       kind: isWorktree(group[0]) ? 'worktree' : 'directory', y, z, nodes: [],
     };
     for (const session of group) {
+      const prior = retained.get(session);
+      if (prior?.key === key) {
+        nodes.push(prior.node);
+        lane.nodes.push(prior.node);
+        byID.set(session.id, { node: prior.node, lane, placed: true });
+        continue;
+      }
       const x = timeX(sessionEnd(session), timeFrame);
       const startX = timeX(session.created, timeFrame);
       const seed = hash(session.id);
@@ -153,7 +164,7 @@ export function makeGraph(sessions: Session[], projects: Project[], previous?: G
     if (session.forkID && byID.has(session.forkID)) edges.push({ from: session.forkID, to: session.id, kind: 'fork' });
     else if (session.parentID && byID.has(session.parentID)) edges.push({ from: session.parentID, to: session.id, kind: 'child' });
   }
-  nodes.forEach((node) => { node.startPosition = trailPosition(node, node.startPosition[0]); });
+  nodes.forEach((node) => { if (retained.get(node.session)?.node !== node) node.startPosition = trailPosition(node, node.startPosition[0]); });
   return { nodes, edges, lanes, start, end, timeFrame };
 }
 

@@ -172,7 +172,7 @@ export function sumUsage(values: readonly RecordedUsage[]): RecordedUsage | unde
   return summary;
 }
 
-export function summarizeUsage(session: Session, messages: readonly ImportedMessage[], historyPartial: boolean): SessionUsage {
+export function summarizeUsage(session: Session, messages: readonly Pick<ImportedMessage, 'id' | 'role' | 'usage'>[], historyPartial: boolean): SessionUsage {
   const native = session.usage?.source === 'session' ? session.usage : undefined;
   if (native && native.total !== null) return { ...native };
   // Existing supported session aggregates remain authoritative.

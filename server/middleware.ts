@@ -1,9 +1,9 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { gzip } from 'node:zlib';
-import { promisify } from 'node:util';
+import { startupView } from './startup-view';
 import { adapters } from './adapters';
 import { SessionGraphStore } from './store';
 import { Importer } from './importer';
+import { LibraryWorker } from './library-worker';
 import { searchClaudeHomes } from './adapters/claude-locations';
 import { getLaunchConnection, prepareLaunch, launchTerminal } from './launch';
 import { isHarness } from '../src/launch-links';
@@ -12,7 +12,6 @@ import { normalizePreferences } from '@sessiongraph/core/preferences';
 import { normalizeViewState } from '@sessiongraph/core/view-state';
 import { PublishingClient, PublishingError } from './publishing';
 import { publishingSettings } from '@sessiongraph/core/public-graph';
-import { withSourcePaths } from './source-paths';
 import { LibraryError } from './library-query';
 import { MAX_SESSION_RECORDS } from './history-limits';
 import { annotateGitCheckouts, resolveCheckouts } from './git-checkouts';
@@ -24,23 +23,34 @@ import { BackgroundSync } from './background-sync';
 import { backgroundStatus, configureCloud, deviceProjects } from './background-cloud';
 
 let publishingClient: PublishingClient | undefined;
-const compress = promisify(gzip);
 
 const generation = Symbol('sessiongraph-backend');
-const runtime = globalThis as typeof globalThis & { sessionGraphRuntime?: { store: SessionGraphStore; importer: Importer; semantic?: SemanticService; history?: HistoryIndexer; service?: LibraryService; background?: BackgroundSync; generation?: symbol } };
+const runtime = globalThis as typeof globalThis & { sessionGraphRuntime?: { store: SessionGraphStore; importer: Importer; search: LibraryWorker; writer: LibraryWorker; semantic?: SemanticService; history?: HistoryIndexer; service?: LibraryService; background?: BackgroundSync; generation?: symbol } };
+export async function closeLibrary() {
+  const current = runtime.sessionGraphRuntime;
+  if (!current) return;
+  runtime.sessionGraphRuntime = undefined;
+  current.background?.close();
+  current.semantic?.close();
+  try {
+    await Promise.allSettled([current.importer.settled(), current.background?.idle(), current.semantic?.idle(),
+      current.history?.close(), current.search.close(), current.writer.close()]);
+  } finally { current.store.close(); }
+}
 export function library() {
-  if (runtime.sessionGraphRuntime?.importer.status.running && runtime.sessionGraphRuntime.generation !== generation) {
-    // HMR can fix an adapter while a long import is in progress. Keep the job
-    // and connection, but replace the methods it calls for subsequent pages.
-    for (const live of runtime.sessionGraphRuntime.importer.adapters) { const updated = adapters.find((adapter) => adapter.id === live.id); if (updated) Object.assign(live, withSourcePaths(updated, runtime.sessionGraphRuntime.store)); }
+  // A worker keeps its adapter code for the entire import, including across HMR.
+  if (runtime.sessionGraphRuntime && runtime.sessionGraphRuntime.generation !== generation && !runtime.sessionGraphRuntime.importer.status.running)
+    void closeLibrary();
+  if (!runtime.sessionGraphRuntime) {
+    const store = new SessionGraphStore(), writer = new LibraryWorker(store.path, 'import');
+    const history = new HistoryIndexer(store, { worker: new LibraryWorker(store.path, 'derive') });
+    runtime.sessionGraphRuntime = { store, writer, history, search: new LibraryWorker(store.path, 'search'),
+      importer: new Importer(store, adapters, writer, () => history.start()), generation };
+    history.start();
   }
-  if (runtime.sessionGraphRuntime && runtime.sessionGraphRuntime.generation !== generation && !runtime.sessionGraphRuntime.importer.status.running) { runtime.sessionGraphRuntime.background?.close(); runtime.sessionGraphRuntime.semantic?.close(); runtime.sessionGraphRuntime.history?.close(); runtime.sessionGraphRuntime.store.close(); runtime.sessionGraphRuntime = undefined; }
-  if (!runtime.sessionGraphRuntime) { const store = new SessionGraphStore(); runtime.sessionGraphRuntime = { store, importer: new Importer(store, adapters), generation }; }
   // The app backend owns opt-in semantic indexing; it never runs during import itself.
   const current = runtime.sessionGraphRuntime;
   current.semantic ??= new SemanticService(current.store);
-  // Older sessions gain derived facts and keyword index rows from saved history.
-  if (!current.history) { current.history = new HistoryIndexer(current.store); current.history.start(); }
   current.service ??= new LibraryService(current.store, current.importer, { service: current.semantic });
   if (!current.background) { current.background = new BackgroundSync(current.importer); current.background.start(); }
   return current as Required<typeof current>;
@@ -64,7 +74,7 @@ export async function sessionGraphMiddleware(req: IncomingMessage, res: ServerRe
   }
   if (req.method !== 'GET' && typeof req.headers['x-sessiongraph-action'] !== 'string') return json(403, { error: 'Use the SessionGraph application.' });
   try {
-    const { store, importer, semantic, history, service, background } = library();
+    const { store, importer, semantic, history, search, service, background } = library();
     if (url.pathname === '/api/sessiongraph/sources/claude-search') {
       if (req.method !== 'POST' || req.headers['x-sessiongraph-action'] !== 'claude-search') return json(403, { error: 'Use Claude history settings.' });
       return json(200, await searchClaudeHomes(store));
@@ -172,7 +182,9 @@ export async function sessionGraphMiddleware(req: IncomingMessage, res: ServerRe
         || value.ids !== undefined && (!Array.isArray(value.ids) || value.ids.some((id: unknown) => typeof id !== 'string'))
         || value.limit !== undefined && (!Number.isInteger(value.limit) || value.limit < 1 || value.limit > 250)
         || value.mode !== undefined && !['hybrid', 'keyword'].includes(value.mode)) return json(400, { error: 'Invalid search request.' });
-      return json(200, await service.searchView(value.query, { ids: value.ids, limit: value.limit, mode: value.mode }));
+      const options = { ids: value.ids, limit: value.limit, mode: value.mode };
+      const vector = await service.viewQueryVector(value.query, value.mode);
+      return json(200, await search.call({ type: 'search', args: [value.query, options, vector] }));
     }
     if (url.pathname === '/api/sessiongraph/search/status' && req.method === 'GET') { history.start(); return json(200, history.status()); }
     // Re-derives every session from saved history; imported history and semantic vectors are kept.
@@ -204,18 +216,15 @@ export async function sessionGraphMiddleware(req: IncomingMessage, res: ServerRe
     if (url.pathname === '/api/sessiongraph' && req.method === 'GET') {
       const selected = new Set(store.selected());
       const sources = adapters.map((a) => ({ id: a.id, name: a.name, description: a.description, capabilities: a.capabilities, selected: selected.has(a.id), available: false, ...store.sourceInfo(a.id) }));
+      if (url.searchParams.get('checkouts') === 'defer') {
+        res.end(startupView(store, semantic, sources, importer.status.running, url.searchParams.has('initial'), url.searchParams.get('since')));
+        return;
+      }
       const data = store.library(sources, importer.status.running);
       // First-run boot only needs the app-owned library. Do not probe saved
       // working directories before onboarding, even for CLI-populated stores.
-      const deferred = url.searchParams.get('checkouts') === 'defer';
-      if (!data.onboarding && !deferred) data.sessions = await annotateGitCheckouts(data.sessions);
+      if (!data.onboarding) data.sessions = await annotateGitCheckouts(data.sessions);
       data.sessions = semantic.annotate(data.sessions);
-      if (deferred && data.sessions.length > 500 && req.headers['accept-encoding']?.split(',').some(value => value.trim() === 'gzip')) {
-        const bytes = await compress(JSON.stringify(data), { level: 1 });
-        res.setHeader('Content-Encoding', 'gzip');
-        res.end(bytes);
-        return;
-      }
       return json(200, data);
     }
     const match = /^\/api\/sessiongraph\/session\/([^/]+)(?:\/(content|timeline|commits|events|event-markers|similar|connection|prepare-launch|open-terminal))?$/.exec(url.pathname);

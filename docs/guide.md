@@ -69,9 +69,9 @@ Choose the history root, not the executable or project working directory.
 the CLI; saving one does not select a source or start importing.
 
 Turn on **Settings → Sources → Auto-import sessions** to refresh selected sources
-at startup and about once a minute, even with the app minimized. SessionGraph
-checks T3 Code and OpenCode database and WAL files every few seconds and groups
-rapid writes into one refresh. Messages appear after the source saves them.
+at startup, even with the app minimized. SessionGraph checks T3 Code and OpenCode
+database and WAL files every few seconds and groups rapid writes into one refresh.
+It checks other sources about once a minute. Messages appear after the source saves them.
 Refresh preserves your view; **Fit view (F)** reframes the overview.
 
 For workspace sync, run `ssg login`, then `ssg sync`. Choosing automatic sync
@@ -172,15 +172,17 @@ aliases are defined in [server/config.ts](../server/config.ts).
 A newer SessionGraph may upgrade the library format in place on first launch. Earlier
 versions then refuse to open that library instead of misreading it, so keep backups
 if you might downgrade.
-The opening screen covers this startup work; saved-history indexing continues
-with progress in the session sidebar. To finish the library upgrade from a terminal,
+Large libraries show the first matching sessions while the rest of the map loads.
+Saved-history indexing continues with progress in the session sidebar.
+To finish the library upgrade from a terminal,
 run `ssg index` with the new version installed. `ssg update` installs the latest
 SessionGraph version. See the [CLI update guide](cli.md#update).
 
 The normalized library stores session/project columns and derived message facts,
 turns, usage records, tool calls, file changes, and plans separately from conversation
-payloads. Existing saved history is indexed in resumable per-session transactions;
-new imports update history, derived facts, and keyword search together. See
+payloads. Existing saved history is indexed in resumable per-session transactions.
+Large new conversations can appear in the app before keyword indexing finishes.
+Search coverage shows how many sessions are ready. See
 [normalization coverage](import-coverage.md#normalized-history) for attribution rules.
 
 ### Attachments

@@ -1,6 +1,8 @@
 import { setImmediate as yieldToIO, setTimeout as sleep } from 'node:timers/promises';
 import type { SessionGraphStore } from './store';
 import { storageFailure } from './local-errors';
+import type { LibraryWorker } from './library-worker';
+import { searchUpgradePending } from './checkpoints';
 
 /**
  * Brings derived facts and the keyword index up to date from saved history,
@@ -11,7 +13,7 @@ export class HistoryIndexer {
   private loop?: Promise<void>;
   private closed = false;
   error?: string;
-  constructor(private store: SessionGraphStore, private options: { pauseMs?: number } = {}) {}
+  constructor(private store: SessionGraphStore, private options: { pauseMs?: number; worker?: LibraryWorker } = {}) {}
   get active() { return Boolean(this.loop); }
   /** Active only while saved history remains to index, so a status check that starts a pass with nothing to do reports idle. */
   status() {
@@ -25,12 +27,22 @@ export class HistoryIndexer {
   }
   /** Settles when the current pass stops (tests and shutdown). */
   idle() { return this.loop ?? Promise.resolve(); }
-  close() { this.closed = true; }
+  close() { this.closed = true; return this.options.worker?.close(); }
   private async run() {
+    // Avoid starting a worker for an up-to-date library. Once running, the
+    // worker's bounded queue decides when to stop without recounting every row.
+    let preflight = Boolean(this.options.worker);
     while (!this.closed) {
-      if (this.store.importActive()) { await sleep(this.options.pauseMs ?? 2_000); continue; }
       try {
-        if (!this.store.deriveStale(1)) return;
+        if (preflight) {
+          const { total, indexed } = this.store.derivedStatus();
+          if (indexed >= total && !searchUpgradePending(this.store.db)) return;
+          preflight = false;
+        }
+        if (this.store.importActive()) { await sleep(this.options.pauseMs ?? 2_000); continue; }
+        if (this.options.worker) {
+          if (!await this.options.worker.call({ type: 'derive' }) && !this.store.importActive()) return;
+        } else if (!this.store.indexNext()) return;
       } catch (error) {
         const failure = storageFailure(error);
         // Another writer held the library; try again shortly without losing progress.

@@ -1,4 +1,5 @@
 import type { Session } from '@sessiongraph/core/types';
+import { viewDateBounds, type ViewState } from '@sessiongraph/core/view-state';
 import { recordedUsage, sessionUsage, sumUsage } from '../server/usage';
 
 /** Only substitute missing totals. A thread can report the same usage as its providers. */
@@ -55,4 +56,11 @@ export function visibleSessions(sessions: Session[]): Session[] {
 
 export function sessionMatchesSource(session: Session, source: string): boolean {
   return !source || session.source === source || Boolean(session.source === 't3-code' && session.linkedSessionIDs?.some((id) => id.startsWith(`${source}:`)));
+}
+
+export function sessionsInView(sessions: Session[], view: ViewState) {
+  const { min, max } = viewDateBounds(view);
+  return sessions.filter(s => sessionMatchesSource(s, view.sourceID) && (!view.projectID || s.projectID === view.projectID) &&
+    (!view.directory || s.directory === view.directory) && (view.includeChildren || !s.parentID || Boolean(s.forkID)) &&
+    (view.includeArchived || !s.archived) && s.created >= min && s.created <= max);
 }

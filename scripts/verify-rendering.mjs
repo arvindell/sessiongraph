@@ -27,11 +27,12 @@ export async function verifySessionList(page, sessions) {
   for (let i = 0; i < 85; i++) await page.keyboard.press('ArrowDown');
   const focus = await page.evaluate(() => {
     const active = document.activeElement, rect = active.getBoundingClientRect(), viewport = document.querySelector('#session-list').getBoundingClientRect();
-    return { id: active.dataset.session, visible: rect.top >= viewport.top - 1 && rect.bottom <= viewport.bottom + 1, selected: active.getAttribute('aria-pressed') };
+    return { id: active.dataset.session, visible: rect.top >= viewport.top - 1 && rect.bottom <= viewport.bottom + 1, selected: active.getAttribute('aria-pressed'),
+      bounds: [rect.top, rect.bottom], viewport: [viewport.top, viewport.bottom], scroll: document.querySelector('#session-list').scrollTop };
   });
   assert.equal(focus.id, ordered[85].id);
   assert.equal(focus.selected, 'true');
-  assert.ok(focus.visible, 'keyboard navigation reveals offscreen rows');
+  assert.ok(focus.visible, `keyboard navigation reveals offscreen rows: ${JSON.stringify(focus)}`);
   await page.evaluate(() => { const list = document.querySelector('#session-list'); list.scrollTop = list.scrollHeight; });
   await settle(page);
   assert.equal(await page.evaluate(() => document.activeElement.dataset.session), focus.id, 'wheel scrolling retains keyboard focus');

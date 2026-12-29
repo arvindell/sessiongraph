@@ -63,10 +63,17 @@ try {
     page.on('requestfailed', request => { if (request.failure()?.errorText !== 'net::ERR_ABORTED') console.error('Request failed:', request.url(), request.failure()); });
     const fixture = await installDemoRoutes(page, { perLane, now: Date.UTC(2026, 10, 27), autoImport: false,
       preferences: { motion: 'off', muted: true }, viewState: { days: 0, includeChildren: true } });
-    const libraryGate = Promise.withResolvers();
+    const libraryGate = Promise.withResolvers(), fullCatalog = Promise.withResolvers();
     let indexing = verify;
+    const preview = fixture.sessions.toSorted((a, b) => b.activity.lastMessageAt - a.activity.lastMessageAt).slice(0, 40);
+    await page.route(url => url.pathname === '/api/sessiongraph', async route => {
+      if (verify) await libraryGate.promise;
+      if (new URL(route.request().url()).searchParams.has('initial'))
+        return route.fulfill({ json: { ...fixture.data, sessions: preview, projects: [], previewTotal: fixture.sessions.length } });
+      if (verify && !process.env.PERF_BASELINE) await fullCatalog.promise;
+      await route.fallback();
+    });
     if (verify) {
-      await page.route(url => url.pathname === '/api/sessiongraph', async route => { await libraryGate.promise; await route.fallback(); });
       await page.route(`${origin}/api/sessiongraph/search/status`, route => route.fulfill({
         json: { indexed: indexing ? 0 : fixture.sessions.length, total: fixture.sessions.length, active: indexing },
       }));
@@ -93,6 +100,20 @@ try {
       await page.waitForSelector('.library-opening:modal');
       assert.match(await page.locator('.library-opening').textContent(), /Opening your library/);
       libraryGate.resolve();
+      if (!process.env.PERF_BASELINE) {
+        await page.waitForSelector('#session-list .session-card');
+        const card = page.locator(`[data-session="${preview[Math.floor(preview.length / 2)].id}"]`);
+        await page.locator('#session-list').evaluate(list => { list.scrollTop = list.scrollHeight / 2; });
+        await card.click();
+        const id = await card.getAttribute('data-session');
+        assert.equal(await card.getAttribute('aria-pressed'), 'true');
+        fullCatalog.resolve();
+        await page.waitForSelector('#close-inspector');
+        assert.equal(new URL(page.url()).searchParams.get('session'), id);
+        assert.ok(await page.locator('#session-list').evaluate(list => list.scrollTop > 0), 'catalog keeps preview scroll position');
+        assert.equal(await page.evaluate(() => document.activeElement.dataset.session), id, 'catalog keeps preview focus');
+        await page.keyboard.press('Escape');
+      }
     }
     try { await page.waitForFunction(() => window.__benchmarkScene?.graph.nodes.length > 0); }
     catch (error) { console.error(errors, await page.evaluate(() => document.body.innerText)); throw error; }
@@ -116,17 +137,23 @@ try {
     const metrics = async () => Object.fromEntries((await cdp.send('Performance.getMetrics')).metrics.map(({ name, value }) => [name, value]));
     // Reach the oldest session. The baseline's "Show more" path rebuilds every
     // preceding card; a virtual list can jump to the same record directly.
-    const deepList = await page.evaluate(async () => {
+    const oldest = fixture.sessions.toSorted((a, b) => b.activity.lastMessageAt - a.activity.lastMessageAt)[fixture.sessions.length - 1].id;
+    const deepList = await page.evaluate(async oldest => {
       const list = document.querySelector('#session-list');
       const start = performance.now();
       while (document.querySelector('#more-sessions')) document.querySelector('#more-sessions').click();
       list.scrollTop = list.scrollHeight;
       await new Promise(requestAnimationFrame);
-      await new Promise(requestAnimationFrame);
-      const cards = list.querySelectorAll('.session-card');
-      return { ms: performance.now() - start, cards: cards.length, last: cards[cards.length - 1]?.dataset.session };
-    });
-    const oldest = fixture.sessions.toSorted((a, b) => b.activity.lastMessageAt - a.activity.lastMessageAt)[fixture.sessions.length - 1].id;
+      // A busy first WebGL frame can delay the scroll event. Include that
+      // delay in the measurement and verify the actual final row is mounted.
+      do {
+        await new Promise(requestAnimationFrame);
+        const cards = list.querySelectorAll('.session-card');
+        const last = cards[cards.length - 1]?.dataset.session;
+        if (last === oldest) return { ms: performance.now() - start, cards: cards.length, last };
+      } while (performance.now() - start < 2000);
+      throw new Error(`Could not reach ${oldest} at ${list.scrollTop}/${list.scrollHeight}`);
+    }, oldest);
     assert.equal(deepList.last, oldest, 'oldest session is reachable');
     // Tiny scrolls are intentional: virtualization should reuse the existing
     // visible rows until a boundary is crossed.

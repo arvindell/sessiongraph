@@ -1,4 +1,5 @@
 import { constants } from 'node:fs';
+import { cachedMetadata, rememberMetadata } from '../discovery-cache';
 import { lstat, open, readdir } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { blankSession, digest, identity, project } from './common';
@@ -134,7 +135,7 @@ export function localFileAdapter(source: LocalSource): SessionAdapter {
       for (const path of listing.files) {
         try {
           const before = await states(path), rev = revision(before);
-          let candidate = metadata.get(path);
+          let candidate = metadata.get(path) ?? cachedMetadata<Candidate>('file:1', path);
           if (!candidate || candidate.revision !== rev) {
             const history = await load(path, rev, before);
             if (!history) {
@@ -153,6 +154,7 @@ export function localFileAdapter(source: LocalSource): SessionAdapter {
             session.forkID = history.fork ? identity(source.id, history.fork) : undefined;
             if (session.title === 'Untitled session' || !session.title) session.title = history.messages.flatMap(m => m.role === 'user' ? m.fragments.filter(f => f.kind === 'You').map(f => f.text) : []).find(Boolean)?.replace(/\s+/g, ' ').slice(0, 180) || `${source.name} session`;
             candidate = { session, todos: history.todos, revision: rev, locator: { path } }; metadata.set(path, candidate);
+            rememberMetadata('file:1', path, candidate);
           }
           const previous = found.get(candidate.session.id);
           const preferred = candidate.locator.path.endsWith('.jsonl'), previousPreferred = previous?.locator.path.endsWith('.jsonl');

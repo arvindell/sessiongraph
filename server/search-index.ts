@@ -16,7 +16,8 @@ import {
   words,
   type Plan,
 } from '../src/search/engine';
-import { databaseGeneration, statement } from './session-rows';
+import { statement } from './session-rows';
+import { ownersPending, revision, scanOwners } from './checkpoints';
 import { injectedBlocks, withoutInjected } from './injected-text';
 
 /**
@@ -93,39 +94,26 @@ function similarTerms(db: DatabaseSync, value: string) {
     .map(row => String(row.term));
 }
 
-/**
- * Message rowid ranges by session. A session's messages are replaced together, so they hold
- * one contiguous rowid range; finding a match's session by range avoids reading its message
- * row, which is large and costs a random disk read. Gaps contain no indexed message;
- * overlapping bounds require an exact lookup instead.
- */
+/** Resolve postings without a random read of the large message payload. */
 interface Ranges {
+  sessions: number;
   starts: Float64Array;
   ends: Float64Array;
   ids: string[];
 }
-const rangeCache = new WeakMap<DatabaseSync, { generation: string; ranges: Ranges | null }>();
-function messageRanges(db: DatabaseSync): Ranges | null {
-  const generation = databaseGeneration(db);
+const rangeCache = new WeakMap<DatabaseSync, { generation: number; ranges: Ranges }>();
+function messageRanges(db: DatabaseSync): Ranges {
+  const generation = revision(db, 'owners');
   const cached = rangeCache.get(db);
   if (cached?.generation === generation) return cached.ranges;
-  const rows = statement(
-    db,
-    `SELECT id, (SELECT min(rowid) FROM messages WHERE session_id=s.id) AS lo,
-      (SELECT max(rowid) FROM messages WHERE session_id=s.id) AS hi FROM sessions s`
-  )
-    .all()
-    .filter(row => row.lo !== null)
-    .map(row => ({ id: String(row.id), lo: Number(row.lo), hi: Number(row.hi) }))
-    .sort((a, b) => a.lo - b.lo);
-  const disjoint = rows.every((row, i) => i === 0 || row.lo > rows[i - 1].hi);
-  const ranges = disjoint
-    ? {
-        starts: Float64Array.from(rows, row => row.lo),
-        ends: Float64Array.from(rows, row => row.hi),
-        ids: rows.map(row => row.id),
-      }
-    : null;
+  const rows = ownersPending(db) ? scanOwners(db).sort((a, b) => a.hi - b.hi)
+    : statement(db, 'SELECT lo,hi,id FROM message_owners ORDER BY hi').all();
+  const ids = rows.map(row => String(row.id));
+  const ranges = {
+    starts: Float64Array.from(rows, row => Number(row.lo)),
+    ends: Float64Array.from(rows, row => Number(row.hi)),
+    sessions: new Set(ids).size, ids,
+  };
   rangeCache.set(db, { generation, ranges });
   return ranges;
 }
@@ -152,21 +140,16 @@ function bodyMatches(db: DatabaseSync, remaining: Set<string>, expression: strin
     bm25(search_sessions, 0, 0, 0, 1) AS files`);
   // For a narrow intersection, skip BM25 before fetching document lengths. Unary + keeps
   // FTS as the outer scan: probing MATCH separately per rowid reinitializes BM25.
-  const narrow = ranges && remaining.size < ranges.ids.length / 8;
+  const narrow = remaining.size < ranges.sessions / 8;
   const rows = narrow
     ? statement(
         db,
         `SELECT rowid, ${scores} FROM search_sessions WHERE search_sessions MATCH ?
       AND +rowid IN (SELECT rowid FROM messages WHERE session_id IN (SELECT value FROM json_each(?)))`
       ).iterate(match, JSON.stringify([...remaining]))
-    : ranges
-      ? statement(db, `SELECT rowid, ${scores} FROM search_sessions WHERE search_sessions MATCH ?`).iterate(match)
-      : statement(
-          db,
-          `SELECT m.session_id, ${scores} FROM search_sessions JOIN messages m ON m.rowid=search_sessions.rowid WHERE search_sessions MATCH ?`
-        ).iterate(match);
+    : statement(db, `SELECT rowid, ${scores} FROM search_sessions WHERE search_sessions MATCH ?`).iterate(match);
   for (const row of rows) {
-    const id = ranges ? sessionOf(ranges, Number(row.rowid)) : String(row.session_id);
+    const id = sessionOf(ranges, Number(row.rowid));
     if (id === undefined || !remaining.has(id)) continue;
     const previous = matches.get(id),
       fields = previous?.fields ?? new Set<Field>();
@@ -201,13 +184,10 @@ function markNearby(db: DatabaseSync, matches: Map<string, RankedMatch>, express
   }
   if (!scopes.size) return;
   const ranges = messageRanges(db);
-  const query = ranges
-    ? statement(db, 'SELECT rowid FROM search_sessions WHERE search_sessions MATCH ?')
-    : statement(db, `SELECT m.session_id FROM search_sessions JOIN messages m ON m.rowid=search_sessions.rowid
-        WHERE search_sessions MATCH ?`);
+  const query = statement(db, 'SELECT rowid FROM search_sessions WHERE search_sessions MATCH ?');
   for (const [columns, wanted] of scopes) {
     for (const row of query.iterate(`{${columns}}: (${expression})`)) {
-      const id = ranges ? sessionOf(ranges, Number(row.rowid)) : String(row.session_id);
+      const id = sessionOf(ranges, Number(row.rowid));
       if (id === undefined || !wanted.delete(id)) continue;
       matches.get(id)!.nearby = true;
       if (!wanted.size) break;
@@ -225,20 +205,6 @@ const EXCERPT_MESSAGES = 4;
 function matchingMessages(db: DatabaseSync, ids: string[], expression: string) {
   const found = new Map<string, number[]>(),
     ranges = messageRanges(db);
-  if (!ranges) {
-    // Interleaved ranges: look up each session's rows by their owner instead.
-    const rows = statement(
-      db,
-      `SELECT f.rowid AS id FROM search_sessions f CROSS JOIN messages m ON m.rowid = f.rowid
-      WHERE search_sessions MATCH ? AND f.rowid BETWEEN ? AND ? AND m.session_id = ? ORDER BY f.rowid DESC LIMIT ${EXCERPT_MESSAGES}`
-    );
-    const bounds = statement(db, 'SELECT min(rowid) AS lo, max(rowid) AS hi FROM messages WHERE session_id=?');
-    for (const id of ids) {
-      const range = bounds.get(id);
-      if (range && range.lo !== null) found.set(id, rows.all(expression, range.lo, range.hi, id).map(row => Number(row.id)));
-    }
-    return found;
-  }
   const wanted = new Set(ids);
   let complete = 0;
   for (const row of statement(db, 'SELECT rowid FROM search_sessions WHERE search_sessions MATCH ? ORDER BY rowid DESC').iterate(expression)) {

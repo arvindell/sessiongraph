@@ -9,6 +9,7 @@ import { t3CodeAdapter } from '../server/adapters/t3-code';
 import { cloudSync } from '../server/cloud-sync';
 import { closeSqliteSnapshots } from '../server/adapters/sqlite-snapshot';
 import { Importer } from '../server/importer';
+import { discover, saveMetadata } from '../server/discovery-cache';
 import { LibraryService } from '../server/library-service';
 import { SessionGraphStore } from '../server/store';
 import { addText, blankMessage, blankSession, digest } from '../server/adapters/common';
@@ -122,6 +123,44 @@ test('T3 refresh corrects attachment-only warnings and keeps warnings for missin
     insert.run('broken', 'app', 3, 'assistant_message', 'completed', at, '{');
     db.prepare('UPDATE orchestration_v2_projection_threads SET updated_at=?').run('2026-11-03T12:01:00Z');
     assert.equal((await refresh()).coverage?.history, 'partial');
+  } finally { store.close(); }
+}));
+
+test('T3 cached message counts follow event sequences, item counters and missing counter rows', async () => fixture(async (_path, db) => {
+  db.exec(`CREATE TABLE orchestration_v2_projection_threads(thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT, default_provider TEXT, created_at TEXT, updated_at TEXT, archived_at TEXT, deleted_at TEXT, payload_json TEXT);
+    CREATE TABLE orchestration_v2_projection_turn_items(thread_id TEXT, ordinal INTEGER, PRIMARY KEY(thread_id,ordinal));
+    CREATE TABLE orchestration_v2_projection_thread_item_counts(thread_id TEXT PRIMARY KEY, item_count INTEGER);
+    CREATE TABLE orchestration_v2_projection_messages(thread_id TEXT, created_at TEXT);
+    CREATE TABLE orchestration_v2_events(thread_id TEXT, sequence INTEGER);
+    CREATE INDEX orchestration_v2_events_thread_sequence_idx ON orchestration_v2_events(thread_id,sequence);
+    INSERT INTO orchestration_v2_projection_turn_items VALUES ('a',1),('a',2),('b',1);
+    INSERT INTO orchestration_v2_projection_thread_item_counts VALUES ('a',2);
+    INSERT INTO orchestration_v2_events VALUES ('a',1),('b',2);`);
+  for (const id of ['a', 'b']) db.prepare('INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?,?,NULL,NULL,?)')
+    .run(id, 'p', id, 'codex', at, at, '{}');
+  const store = new SessionGraphStore(':memory:');
+  try {
+    const read = async (writes: number) => {
+      const { result, updates } = await discover(store.db, t3CodeAdapter);
+      assert.equal(updates.length, writes);
+      saveMetadata(store.db, t3CodeAdapter.id, updates);
+      return result.sessions.map(s => s.revision);
+    };
+    const initial = await read(1);
+    assert.deepEqual(initial, await read(0));
+    db.exec(`INSERT INTO orchestration_v2_events VALUES ('a',3);
+      INSERT INTO orchestration_v2_projection_messages VALUES ('a','${at}');`);
+    const changed = await read(1);
+    assert.notEqual(changed[0], initial[0]);
+    assert.equal(changed[1], initial[1]);
+    db.exec(`DELETE FROM orchestration_v2_projection_turn_items WHERE thread_id='a' AND ordinal=1;
+      UPDATE orchestration_v2_projection_thread_item_counts SET item_count=1;
+      INSERT INTO orchestration_v2_projection_turn_items VALUES ('b',2);`);
+    const final = await read(1);
+    assert.notEqual(final[0], changed[0]);
+    assert.notEqual(final[1], changed[1]);
+    db.exec('DROP TABLE orchestration_v2_projection_thread_item_counts; DROP TABLE orchestration_v2_events');
+    assert.deepEqual(await read(0), final);
   } finally { store.close(); }
 }));
 

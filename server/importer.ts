@@ -5,6 +5,10 @@ import { SessionGraphStore } from './store';
 import { pinSourceRoots, withSourcePaths } from './source-paths';
 import { LibraryError } from './library-query';
 import { storageFailure } from './local-errors';
+import { discover, saveMetadata } from './discovery-cache';
+import { IMPORT_METADATA_VERSION } from './usage';
+import { COMMIT_EXTRACTOR_VERSION } from './commit-extraction';
+import type { LibraryWorker } from './library-worker';
 
 type SourceTiming = NonNullable<ImportStatus['timings']>['sources'][string];
 
@@ -12,7 +16,8 @@ export class Importer {
   status: ImportStatus = { running: false, discovered: 0, imported: 0, unchanged: 0, failed: 0, errors: [], warnings: [] };
   private job?: Promise<void>;
   readonly adapters: SessionAdapter[];
-  constructor(readonly store: SessionGraphStore, adapters: SessionAdapter[]) {
+  constructor(readonly store: SessionGraphStore, adapters: SessionAdapter[], private worker?: LibraryWorker,
+    private afterImport?: () => void) {
     this.adapters = adapters.map(adapter => withSourcePaths(adapter, store));
   }
   async sources(ids?: string[]): Promise<SourceStatus[]> {
@@ -44,8 +49,20 @@ export class Importer {
     }
     const started = performance.now();
     this.status = { running: true, discovered: 0, imported: 0, unchanged: 0, failed: 0, errors: [], warnings: [], timings: { totalMs: 0, sources: {} } };
-    const heartbeat = setInterval(() => this.store.heartbeat(), 5000);
-    this.job = this.run(ids || this.store.selected()).catch(error => {
+    const heartbeat = setInterval(() => {
+      // A worker can hold SQLite's write lock across a very large session.
+      // Its next transaction still has to verify the parent's lease.
+      try { this.store.heartbeat(); }
+      catch (error) {
+        const failure = storageFailure(error);
+        if (failure?.code !== 'LIBRARY_BUSY') this.report('warnings', failure?.message ?? 'Could not refresh the import lock.');
+      }
+    }, 5000);
+    const selected = ids || this.store.selected();
+    const job = this.worker && selected.length
+      ? this.worker.call({ type: 'import', ids: selected, owner: this.store.importOwner() }, status => Object.assign(this.status, status)).then(() => {})
+      : this.run(selected);
+    this.job = job.catch(error => {
       this.status.failed++;
       this.report('errors', error instanceof LibraryError ? error.message : storageFailure(error)?.message ?? 'Import failed. Try again.');
     }).finally(() => {
@@ -53,6 +70,7 @@ export class Importer {
       try { this.store.releaseImport(); } catch (error) { this.status.failed++; this.report('errors', storageFailure(error)?.message ?? 'Could not release the import lock.'); }
       this.status.running = false; this.status.source = undefined; this.status.progress = undefined; this.job = undefined;
       this.status.timings!.totalMs = performance.now() - started;
+      this.afterImport?.();
     });
     return this.status;
   }
@@ -61,8 +79,31 @@ export class Importer {
     const messages = this.status[kind] ??= [];
     if (!messages.includes(message)) messages.push(message);
   }
-  private async run(ids: string[]) {
+  private async discovery(adapter: SessionAdapter, reader?: LibraryWorker) {
+    const start = performance.now();
+    try {
+      // Only these two adapters have complete, WAL-aware file markers.
+      const mark = ['opencode','t3-code'].includes(adapter.id) && await adapter.changeMarker?.().catch(() => undefined);
+      const key = mark && JSON.stringify([1, mark, IMPORT_METADATA_VERSION, COMMIT_EXTRACTOR_VERSION,
+        this.store.storesAttachments(), this.store.setting('sourcePaths')]);
+      if (key) {
+        const row = this.store.db.prepare("SELECT data FROM discovery_cache WHERE source=? AND kind='completed' AND path=?").get(adapter.id, key);
+        if (row && !this.store.sourceInfo(adapter.id).error) {
+          const { count, warnings } = JSON.parse(String(row.data));
+          return { skipped: { count, warnings }, elapsed: performance.now() - start };
+        }
+      }
+      // Keep the two large SQLite snapshots with their paged readers.
+      const found = reader && !adapter.changeMarker
+        ? await reader.call({ type: 'discover', source: adapter.id }) : await discover(this.store.db, adapter);
+      return { found, key, elapsed: performance.now() - start };
+    } catch (error) { return { error, elapsed: performance.now() - start }; }
+  }
+  /** The parent owns the lease and heartbeat. A single writer consumes one
+   * discovery at a time, with at most one additional source in flight. */
+  async run(ids: string[], reader?: LibraryWorker) {
     const selected = this.adapters.filter((a) => ids.includes(a.id));
+    let pending: ReturnType<Importer['discovery']> | undefined;
     for (const [index, adapter] of selected.entries()) {
       let changed = false;
       const timing = this.status.timings!.sources[adapter.id] = { discoveryMs: 0, readMs: 0, stageMs: 0, commitMs: 0 };
@@ -70,13 +111,23 @@ export class Importer {
       const progress: NonNullable<ImportStatus['progress']> = { sourceNumber: index + 1, sourceCount: selected.length, processed: 0 };
       this.status.progress = progress;
       try {
-        const started = performance.now();
-        const discovery = await (async () => {
-          try {
-            if (!await adapter.detect()) throw new Error('Source unavailable.');
-            return await adapter.discover();
-          } finally { timing.discoveryMs += performance.now() - started; }
-        })();
+        const next = selected[index + 1];
+        const current = pending ?? this.discovery(adapter, reader);
+        pending = reader && next && Boolean(next.changeMarker) !== Boolean(adapter.changeMarker)
+          ? this.discovery(next, reader) : undefined;
+        const prepared = await current;
+        if (!pending && reader && next && !next.changeMarker) pending = this.discovery(next, reader);
+        timing.discoveryMs = prepared.elapsed;
+        if ('error' in prepared) throw prepared.error;
+        if (prepared.skipped) {
+          const { count, warnings } = prepared.skipped;
+          this.status.discovered += count; this.status.unchanged += count;
+          for (const warning of warnings) this.report('warnings', warning);
+          this.store.recordSource(adapter.id);
+          continue;
+        }
+        const { result: discovery, updates } = prepared.found;
+        if (updates.length) this.store.importWrite(() => saveMetadata(this.store.db, adapter.id, updates));
         const failedBefore = this.status.failed;
         const discoveryErrors = [...new Set(discovery.errors)];
         const seen = new Map(discovery.sessions.map((candidate) => [candidate.session.id, candidate]));
@@ -89,16 +140,29 @@ export class Importer {
           this.report('errors', discoveryErrors[0]);
         }
         this.store.saveProjects(discovery.projects, adapter.id);
-        for (const candidate of seen.values()) {
-          const { unchanged, hadConversation, metadataChanged } = this.store.prepareImport(candidate);
-          if (!unchanged || metadataChanged) changed = true;
-          if (unchanged) this.status.unchanged++;
-          else await this.importHistory(adapter, candidate, hadConversation, timing);
-          progress.processed++;
-          if (!unchanged || progress.processed % 100 === 0) await yieldToIO();
+        const candidates = [...seen.values()];
+        for (let at = 0; at < candidates.length; at += 100) {
+          const batch = candidates.slice(at, at + 100);
+          const states = this.store.prepareBatch(batch);
+          for (const [i, candidate] of batch.entries()) {
+            const { unchanged, hadConversation, metadataChanged } = states[i];
+            if (!unchanged || metadataChanged) changed = true;
+            if (unchanged) this.status.unchanged++;
+            else await this.importHistory(adapter, candidate, hadConversation, timing, Boolean(reader));
+            progress.processed++;
+          }
+          await yieldToIO();
         }
         const failed = this.status.failed - failedBefore;
         if (discoveryErrors.length) this.status.failed++;
+        const key = prepared.key;
+        if (!failed && !discoveryErrors.length && key) {
+          this.store.importWrite(() => {
+            this.store.db.prepare("DELETE FROM discovery_cache WHERE source=? AND kind='completed'").run(adapter.id);
+            this.store.db.prepare("INSERT INTO discovery_cache VALUES (?,'completed',?,?)")
+              .run(adapter.id, key, JSON.stringify({ count: seen.size, warnings: discovery.warnings }));
+          });
+        }
         this.store.recordSource(adapter.id, [...discoveryErrors, failed ? `${failed} ${failed === 1 ? 'session' : 'sessions'} failed to import. Run sync to retry.` : ''].filter(Boolean).join(' ') || undefined, changed);
       } catch (error) {
         if (error instanceof LibraryError && error.code === 'IMPORT_BUSY') throw error;
@@ -108,12 +172,21 @@ export class Importer {
       }
     }
   }
-  private async importHistory(adapter: SessionAdapter, candidate: Candidate, hadConversation: boolean, timing: SourceTiming) {
+  private async importHistory(adapter: SessionAdapter, candidate: Candidate, hadConversation: boolean, timing: SourceTiming,
+    backgroundIndex: boolean, replay = false): Promise<void> {
     try {
       candidate.storeAttachments = this.store.storesAttachments();
-      this.store.beginHistory();
+      const prior = adapter.checkpoint && !replay ? this.store.appendState(candidate) : undefined;
+      const resume = !replay && await adapter.checkpoint?.(candidate, prior?.checkpoint) ? prior : undefined;
+      const original = resume && structuredClone(candidate);
+      if (resume) {
+        candidate.session.model = resume.model;
+        candidate.locator.executionCwd = resume.executionCwd ?? '';
+        candidate.locator.turnID = resume.turnID ?? '';
+      }
+      this.store.beginHistory(candidate, resume);
       const cursors = new Set<string>();
-      let cursor: string | undefined, partial = false, count = 0, conversation = false, note: string | undefined;
+      let cursor = resume ? String(resume.checkpoint.bytes) : undefined, partial = false, count = 0, conversation = false, note: string | undefined;
       do {
         const readStarted = performance.now();
         const page = await adapter.read(candidate, cursor).finally(() => { timing.readMs += performance.now() - readStarted; });
@@ -128,11 +201,19 @@ export class Importer {
         if (cursor) cursors.add(cursor);
         await yieldToIO();
       } while (cursor);
+      if (resume && original) {
+        const start = performance.now();
+        const appended = !partial && this.store.finishAppend(candidate, resume);
+        timing.commitMs += performance.now() - start;
+        if (!appended) return await this.importHistory(adapter, original, hadConversation, timing, backgroundIndex, true);
+        this.status.imported++;
+        return;
+      }
       // A lifecycle-only export must never erase a previously saved conversation.
       if (hadConversation && !conversation) throw new Error('No readable conversation.');
       const commitStarted = performance.now();
       // OpenCode lists newest first; preserve other adapters' order for untimed messages.
-      try { this.store.finishHistory(candidate, partial, note, adapter.id === 'opencode'); }
+      try { this.store.finishHistory(candidate, partial, note, adapter.id === 'opencode', backgroundIndex && count >= 512); }
       finally { timing.commitMs += performance.now() - commitStarted; }
       this.status.imported++;
     } catch (error) {
