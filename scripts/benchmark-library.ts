@@ -116,10 +116,13 @@ const ids = store.library([], false).sessions.map(s => s.id);
 const sample = Array.from({ length: 1000 }, (_, i) => ids[(i * 7919) % ids.length]);
 metrics.reopen = measure('reopen library', () => { store.close(); store = new SessionGraphStore(path); });
 metrics.libraryLoad = measure('library load (all sessions)', () => store.library([], false));
+metrics.startupPayload = measure('startup: read and encode library', () => JSON.stringify(store.library([], false)));
 metrics.getSession1000 = measure('getSession x1000', () => { for (const id of sample) store.getSession(id); });
 metrics.readMessages100 = measure('message pages x100', () => { for (const id of sample.slice(0, 100)) store.messages(id, { limit: 20 }); });
 metrics.readEvents100 = measure('event pages x100', () => { for (const id of sample.slice(0, 100)) store.events(id); });
-const discovered = ids.map(id => {
+// Discovery checks raw provider rows too, including those folded into T3 threads in the UI.
+const discoveryIDs = normalized(store) ? store.db.prepare('SELECT id FROM sessions').all().map(row => String(row.id)) : ids;
+const discovered = discoveryIDs.map(id => {
   const current = store.getSession(id)!;
   return {
     session: { ...current, activity: undefined, commits: undefined, coverage: undefined, usage: undefined },
@@ -127,6 +130,14 @@ const discovered = ids.map(id => {
     locator: { path: `/synthetic/${current.source}/${current.nativeID!.slice(7)}.jsonl` },
   };
 });
+if (typeof store.prepareImport === 'function') {
+  metrics.unchangedBySource = Object.fromEntries([...new Set(sources)].map(source => {
+    const batch = discovered.filter(c => c.session.source === source);
+    return [source, { sessions: batch.length, ...measure(`unchanged ${source} x${batch.length}`, () => {
+      for (const candidate of batch) store.prepareImport(candidate);
+    }) }];
+  }));
+}
 metrics.unchangedSync = measure('unchanged sync (all sessions)', () => {
   for (const candidate of discovered) {
     if (typeof store.prepareImport === 'function') store.prepareImport(candidate);

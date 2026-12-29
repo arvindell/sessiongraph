@@ -1,10 +1,9 @@
 import { rm } from 'node:fs/promises';
 import type { Session } from '@sessiongraph/core/types';
-import { sessionEnd } from '@sessiongraph/core/layout';
 import type { SessionGraphStore } from '../store';
 import type { SemanticHit, SemanticStatus } from '../../src/search/types';
 import { MODEL, MODEL_BYTES, MODEL_KEY, documentText, downloadModel, modelDirectory, modelReady, queryText } from './model';
-import { chunkPrompts, semanticVersion, sessionPrompts, vectorsMatch } from './text';
+import { chunkPrompts, semanticVersion, sessionPrompts, vectorsMatch, type SemanticSession } from './text';
 import { centroid, dot, fromBlob, nearestTopic, toBlob, topicCount } from './vectors';
 import { WorkerEngine, type SemanticEngine } from './engine';
 
@@ -60,6 +59,16 @@ export class SemanticService {
       JOIN sessions s ON s.id=l.session_id WHERE s.source='t3-code'`).all().map((row) => String(row.id)));
     return this.store.library([], false).sessions.filter((s) => !claimed.has(s.id) && (!s.parentID || Boolean(s.forkID)));
   }
+  /** Index checks only need version inputs. Relationship remapping is needed
+   * for links and topics, but never changes whether a parent or fork exists. */
+  private indexSessions(): SemanticSession[] {
+    return this.store.db.prepare(`SELECT id, title, coalesce(history_revision, revision, '') AS revision,
+        coalesce(import_version, 0) AS importVersion
+      FROM sessions WHERE (parent_id IS NULL OR fork_id IS NOT NULL)
+      AND id NOT IN (SELECT l.linked_session_id FROM linked_sessions l
+        JOIN sessions owner ON owner.id=l.session_id WHERE owner.source='t3-code')
+      ORDER BY max(created, coalesce(last_message_at, created)) DESC`).all() as SemanticSession[];
+  }
   /** Drop vectors, topics and links of sessions that are no longer indexed. History is untouched. */
   private prune(keep: ReadonlySet<string>) {
     const stale = [...this.versions().keys()].filter((id) => !keep.has(id));
@@ -77,7 +86,7 @@ export class SemanticService {
   /** Status polls stay cheap: counting coverage parses every session's metadata. */
   private coverage() {
     if (this.coverageCache && performance.now() - this.coverageCache.at < 15_000) return this.coverageCache.value;
-    const sessions = this.sessions(), versions = this.versions();
+    const sessions = this.indexSessions(), versions = this.versions();
     const value = { indexed: sessions.filter((s) => versions.get(s.id) === semanticVersion(s)).length, total: sessions.length };
     this.coverageCache = { at: performance.now(), value };
     return value;
@@ -119,6 +128,8 @@ export class SemanticService {
     if (this.directory) await rm(this.directory, { recursive: true, force: true });
     return this.status();
   }
+  /** Status polling must not interrupt the retry delay or wake an idle worker. */
+  ensureStarted() { if (!this.loop) this.start(); }
   start() {
     if (this.closed || !this.enabled || this.settings().paused) return;
     if (this.loop) { this.wake?.(); return; }
@@ -139,19 +150,22 @@ export class SemanticService {
   private async run() {
     while (!this.closed && this.enabled && !this.settings().paused) {
       const controller = this.controller = new AbortController();
+      let phase = 'Model download';
       try {
         if (!this.modelAvailable()) {
           this.progress = { state: 'downloading', download: { received: 0, total: MODEL_BYTES } };
           await downloadModel(this.directory!, (received, total) => { this.progress.download = { received, total }; }, controller.signal, this.options.fetch);
         }
+        phase = 'Session indexing';
         const changed = await this.index(controller.signal);
+        phase = 'Topic and similarity updates';
         // New or refreshed sessions join topics and links incrementally; a full re-cluster
         // runs only when topics are missing, a tenth of the library changed, or daily.
         if (!controller.signal.aborted && (this.topicsStale() || changed.length && this.reclusterDue(changed.length))) await this.recluster();
         else if (!controller.signal.aborted && changed.length) this.refresh(changed);
       } catch (error) {
         if (controller.signal.aborted) continue;
-        this.progress = { state: 'error', error: error instanceof Error ? error.message : 'Semantic indexing failed.' };
+        this.progress = { ...this.progress, state: 'error', error: `${phase}: ${error instanceof Error ? error.message : 'Semantic indexing failed.'}` };
         await this.sleep(60_000);
         this.progress = {};
         continue;
@@ -164,7 +178,7 @@ export class SemanticService {
 
   /** Embed new or changed sessions, most recent activity first, in small resumable windows. */
   private async index(signal: AbortSignal) {
-    const sessions = this.sessions().sort((a, b) => sessionEnd(b) - sessionEnd(a));
+    const sessions = this.indexSessions();
     this.prune(new Set(sessions.map((s) => s.id)));
     const versions = this.versions();
     const pending = sessions.filter((s) => versions.get(s.id) !== semanticVersion(s));
@@ -173,7 +187,7 @@ export class SemanticService {
     const started = performance.now();
     this.progress = { state: pending.length ? 'indexing' : 'ready', indexed, total: sessions.length };
     while (next < pending.length && !signal.aborted) {
-      const window: { session: Session; chunks: string[]; prompts: number }[] = [], rekey: typeof window = [];
+      const window: { session: SemanticSession; chunks: string[]; prompts: number }[] = [], rekey: typeof window = [];
       for (let size = 0; next < pending.length && size < WINDOW;) {
         const session = pending[next++], prompts = sessionPrompts(this.store.db, session.id);
         const item = { session, ...chunkPrompts(session.title, prompts) };
@@ -200,7 +214,7 @@ export class SemanticService {
     return changed;
   }
   /** Record the current version for sessions whose embedded text is unchanged. */
-  private rekey(items: { session: Session; prompts: number }[]) {
+  private rekey(items: { session: SemanticSession; prompts: number }[]) {
     if (!items.length) return;
     const db = this.store.db;
     db.exec('BEGIN IMMEDIATE');
@@ -213,7 +227,7 @@ export class SemanticService {
       db.exec('COMMIT');
     } catch (error) { db.exec('ROLLBACK'); throw error; }
   }
-  private write(window: { session: Session; chunks: string[]; prompts: number }[], vectors: Map<string, Float32Array>) {
+  private write(window: { session: SemanticSession; chunks: string[]; prompts: number }[], vectors: Map<string, Float32Array>) {
     const db = this.store.db, written: string[] = [];
     db.exec('BEGIN IMMEDIATE');
     try {

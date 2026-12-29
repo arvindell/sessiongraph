@@ -55,7 +55,10 @@ export async function openCodeDatabases(): Promise<string[]> {
   } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []; throw error; }
 }
 
+const snapshotSchemas = new WeakMap<DatabaseSync, Schema[]>();
 function schemas(db: DatabaseSync): Schema[] {
+  const cached = snapshotSchemas.get(db);
+  if (cached) return cached;
   const result: Schema[] = [];
   for (const version of ['2', '1'] as const) {
     const session = version === '2' ? 'session_v2' : 'session', message = version === '2' ? 'session_message' : 'message', part = version === '2' ? 'session_part' : 'part';
@@ -71,6 +74,7 @@ function schemas(db: DatabaseSync): Schema[] {
     result.push({ version, session, message, part: hasTable(db, part) ? part : undefined });
   }
   if (!result.length) throw new Error('Unsupported OpenCode database schema.');
+  snapshotSchemas.set(db, result);
   return result;
 }
 
@@ -121,6 +125,9 @@ function discoverDatabase(db: DatabaseSync, path: string, snapshot: string) {
   const sequences = eventSequences(db);
   for (const schema of schemas(db)) {
     const content = contentRevision(db, schema);
+    const todoTable = schema.version === '2' && hasTable(db, 'todo_v2') ? 'todo_v2' : 'todo';
+    const todoColumns = hasTable(db, todoTable) ? columns(db, todoTable) : new Set<string>();
+    const readTodos = ['session_id', 'content', 'status', 'position'].every(name => todoColumns.has(name));
     const revision = (nativeID: string) => schema.version === '2' && sequences?.has(nativeID) ? ['events', sequences.get(nativeID)] : ['content', ...content(nativeID)];
     for (const row of historyRows(db, schema.session, sessionFields, undefined, 'id')) {
       const nativeID = text(row.id), id = identity('opencode', nativeID);
@@ -157,8 +164,7 @@ function discoverDatabase(db: DatabaseSync, path: string, snapshot: string) {
         }
         const diff = { additions: tokenCount(row.summary_additions), deletions: tokenCount(row.summary_deletions), files: tokenCount(row.summary_files) };
         if (Object.values(diff).some(value => value !== null)) Object.assign(session, { diff });
-        const todoTable = schema.version === '2' && hasTable(db, 'todo_v2') ? 'todo_v2' : 'todo';
-        const todos = hasTable(db, todoTable) && ['session_id', 'content', 'status', 'position'].every(name => columns(db, todoTable).has(name))
+        const todos = readTodos
           ? todoInput(JSON.stringify({ todos: [...historyRows(db, todoTable, ['content', 'status', 'priority'], ['session_id', nativeID], 'position')] }))?.items : undefined;
         const boundary = object(optionalJSON(row.fork_boundary));
         let inheritedThrough: number | undefined;
@@ -218,6 +224,9 @@ export const opencodeAdapter: SessionAdapter = {
       if (!schema) throw new Error('OpenCode history schema changed.');
       const data = `CASE WHEN length(CAST(data AS BLOB))<=${MAX_JSON} THEN data END AS data`;
       const messages: ImportedMessage[] = [];
+      const attachments = hasTable(db, 'blob_ref') && hasTable(db, 'blob') ? db.prepare(`SELECT b.hash, b.mime, b.bytes,
+        ${candidate.storeAttachments ? `CASE WHEN b.bytes<=${MAX_JSON} THEN b.data END` : 'NULL'} AS data
+        FROM blob_ref r JOIN blob b ON b.hash=r.hash WHERE r.session_id=? AND r.message_id=? ORDER BY r.seq, b.hash`) : undefined;
       let bytes = 0, more = false;
       for (const row of iterate(db, `SELECT id, time_created, ${schema.version === '2' ? 'type, seq' : 'NULL AS type'}, ${data}
         FROM "${schema.message}" WHERE session_id=? ORDER BY ${schema.version === '2' ? 'seq DESC, id DESC' : 'time_created DESC, id DESC'} LIMIT ${PAGE + 1} OFFSET ?`,
@@ -234,11 +243,8 @@ export const opencodeAdapter: SessionAdapter = {
           : { ...body, type: row.type, content: [...parts, ...(Array.isArray(body.content) ? body.content : [])] };
         const message = openCodeMessage({ ...raw, id: text(row.id), time: { ...object(raw.time), created: time(raw.time?.created) || time(row.time_created) } } as RawMessage, candidate.session.id);
         if (candidate.locator.inheritedThrough !== undefined && typeof row.seq === 'number') message.inherited = row.seq <= Number(candidate.locator.inheritedThrough);
-        if (hasTable(db, 'blob_ref') && hasTable(db, 'blob')) {
-          const refs = db.prepare(`SELECT b.hash, b.mime, b.bytes,
-            ${candidate.storeAttachments ? `CASE WHEN b.bytes<=${MAX_JSON} THEN b.data END` : 'NULL'} AS data
-            FROM blob_ref r JOIN blob b ON b.hash=r.hash WHERE r.session_id=? AND r.message_id=? ORDER BY r.seq, b.hash`)
-            .all(candidate.session.nativeID!, message.id);
+        if (attachments) {
+          const refs = attachments.all(candidate.session.nativeID!, message.id);
           for (const ref of refs) {
             if (ref.data instanceof Uint8Array) budget.bytes += ref.data.byteLength;
             if (budget.bytes > HISTORY_SNAPSHOT_BYTES) throw new Error('OpenCode attachments exceed the 512 MB page safety limit.');

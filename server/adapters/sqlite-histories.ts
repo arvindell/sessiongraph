@@ -25,9 +25,16 @@ function parseHistory(source: DatabaseHarness, db: DatabaseSync, row: Raw, path:
   } finally { budget = previous; }
 }
 
+// Private snapshots are immutable. Avoid repeated schema probes on every nested read.
+const schemas = new WeakMap<DatabaseSync, Map<string, Set<string>>>();
 export function columns(db: DatabaseSync, table: string): Set<string> {
+  const cached = schemas.get(db)?.get(table);
+  if (cached) return cached;
   if (!/^[a-z_][a-z0-9_]*$/.test(table) || !hasTable(db, table)) throw new Error(`Unsupported history table: ${table}.`);
-  return new Set(db.prepare(`PRAGMA table_info("${table}")`).all().map(r => String(r.name)));
+  const names = new Set(db.prepare(`PRAGMA table_info("${table}")`).all().map(r => String(r.name)));
+  if (!schemas.has(db)) schemas.set(db, new Map());
+  schemas.get(db)!.set(table, names);
+  return names;
 }
 
 /** Iterate discovery metadata without buffering or budgeting the entire library. */
@@ -87,6 +94,8 @@ export interface DatabaseHarness {
   table: string | ((db: DatabaseSync) => string);
   key: string;
   fields: string[];
+  /** Source-maintained transcript marker. Older schemas fall back to the file snapshot. */
+  marker?: (db: DatabaseSync, row: Raw) => unknown;
   parse: (db: DatabaseSync, row: Raw, path: string) => LocalHistory | undefined;
   description?: string;
   history?: boolean;
@@ -107,10 +116,19 @@ export function sqliteHistoryAdapter(source: DatabaseHarness): SessionAdapter {
           if (!cached || cached.revision !== rev) {
             cached = withSqliteSnapshot(path, db => {
               const table = typeof source.table === 'string' ? source.table : source.table(db);
+              const previous = new Map(cached?.candidates.map(c => [c.locator.key, c]));
               const values = historyRows(db, table, source.fields, undefined, source.key), found: Candidate[] = [];
               const blocked: string[] = [], errors: string[] = []; let failed = 0;
               for (const row of values) {
                 try {
+                  const key = String(row[source.key]);
+                  const marker = source.marker?.(db, row);
+                  const revision = marker == null ? rev : digest([source.version, source.id, path, table, row, marker]);
+                  const prior = previous.get(key);
+                  if (prior?.revision === revision) {
+                    found.push({ ...prior, locator: { ...prior.locator, snapshot } });
+                    continue;
+                  }
                   const h = parseHistory(source, db, row, path); if (!h) continue;
                   if (source.history !== false && !h.messages.length) { blocked.push(identity(source.id, String(row[source.key]))); continue; }
                   if (!h.nativeID || h.nativeID.length > 512) throw new Error('Missing native session identity.');
@@ -123,7 +141,7 @@ export function sqliteHistoryAdapter(source: DatabaseHarness): SessionAdapter {
                   session.parentID = h.parent ? identity(source.id, h.parent) : undefined;
                   session.forkID = h.fork ? identity(source.id, h.fork) : undefined;
                   if (!session.title || session.title === 'Untitled session') session.title = h.messages.flatMap(m => m.role === 'user' ? m.fragments.filter(f => f.kind === 'You').map(f => f.text) : []).find(Boolean)?.replace(/\s+/g, ' ').slice(0, 180) || `${source.name} session`;
-                  found.push({ session, revision: rev, locator: { path, snapshot, table, key: String(row[source.key]) } });
+                  found.push({ session, revision, locator: { path, snapshot, table, key } });
                 } catch { blocked.push(identity(source.id, String(row[source.key]))); failed++; }
               }
               if (failed) errors.push(`${source.name}: Skipped ${failed} unreadable, undated, unsupported, or oversized ${failed === 1 ? 'session' : 'sessions'}.`);

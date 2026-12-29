@@ -171,6 +171,7 @@ welcome.innerHTML = `<div class="welcome-content">
 document.body.append(welcome);
 let onboardingStarted = false;
 let sceneScheduled = false;
+const sceneModule = import('@sessiongraph/core/scene').catch(() => undefined);
 function openOnboarding() {
   if (onboardingStarted) { void imports.open(true); return; }
   if (!welcome.open) { welcome.showModal(); modalVisibility(); }
@@ -328,7 +329,7 @@ function emptyInspector() {
 emptyInspector();
 
 async function initializeScene() { try {
-  const { TimelineScene } = await import('@sessiongraph/core/scene');
+  const { TimelineScene } = await sceneModule ?? await import('@sessiongraph/core/scene');
   scene = new TimelineScene($('#scene'), {
     onSelect: (id) => { if (id) { void audio.play('select'); selectSession(id); } else clearSelection(); },
     onPlaybackInterrupt: stopPlayback,
@@ -375,7 +376,15 @@ async function initializeScene() { try {
 } catch (error) {
   console.error('[sessiongraph] Graphics initialization failed', error);
   showToast('3D requires WebGL. You can still browse sessions in the list.');
-} finally { sceneLoading = false; if (data) renderGraphMessage(); } }
+} finally {
+  sceneLoading = false;
+  if (data) renderGraphMessage();
+  performance.mark('sessiongraph:scene-ready');
+  requestAnimationFrame(() => window.setTimeout(() => {
+    void pollSemantic();
+    if (data) void enrichCheckouts(data);
+  }, 0));
+} }
 $('#scene').addEventListener('scene-error', (event) => showToast((event as CustomEvent<string>).detail));
 
 async function fetchJSON<T>(url: string, signal?: AbortSignal, fallback = 'Could not load session details.'): Promise<T> {
@@ -408,7 +417,7 @@ function renderIndexProgress(status: SemanticStatus) {
   if (!progress) return;
   indexProgress.querySelector('.index-progress-label')!.textContent = progress.label;
   indexProgress.querySelector<HTMLElement>('.index-progress-bar i')!.style.width = `${Math.round(progress.progress * 1000) / 10}%`;
-  indexProgress.title = 'Semantic search index. Open Settings → Search to pause or manage it.';
+  indexProgress.title = status.error ? `${status.error} Retrying shortly.` : 'Semantic search index. Open Settings → Search to pause or manage it.';
 }
 let semanticPoll = 0;
 async function pollSemantic() {
@@ -421,8 +430,21 @@ async function pollSemantic() {
   } catch { /* The local backend may be restarting; try again later. */ }
   semanticPoll = window.setTimeout(() => void pollSemantic(), document.hidden ? 60_000 : busy ? 3_000 : enabled ? 20_000 : 60_000);
 }
-document.addEventListener('visibilitychange', () => { if (!document.hidden) void pollSemantic(); });
-void pollSemantic();
+document.addEventListener('visibilitychange', () => { if (!document.hidden && !sceneLoading) void pollSemantic(); });
+let checkouts = new Map<string, Session['checkout']>();
+async function enrichCheckouts(snapshot: SessionGraphData) {
+  if (snapshot.onboarding) return;
+  try {
+    const entries = await fetchJSON<[string, Session['checkout']][]>('/api/sessiongraph/checkouts');
+    if (snapshot !== data) return;
+    const next = new Map(entries);
+    const changed = filtered.some(s => JSON.stringify(s.checkout) !== JSON.stringify(next.get(s.directory)));
+    checkouts = next;
+    for (const session of snapshot.sessions) session.checkout = next.get(session.directory);
+    if (changed && (graphGrouping === 'repository' || graphGrouping === 'worktree' || graphGrouping === 'topic')) updateFilters(false, true);
+    performance.mark('sessiongraph:checkouts-ready');
+  } catch { /* Keep directory grouping until the next refresh. */ }
+}
 async function load(background = false) {
   if (!data && !libraryOpening.open) libraryOpening.showModal();
   const refresh = $<HTMLButtonElement>('#refresh');
@@ -430,7 +452,9 @@ async function load(background = false) {
   refresh.classList.add('spinning');
   try {
     const preferenceRevision = settingsSaver?.revision;
-    const next = await fetchJSON<SessionGraphData>('/api/sessiongraph', undefined, 'Could not load the library.');
+    const next = await fetchJSON<SessionGraphData>('/api/sessiongraph?checkouts=defer', undefined, 'Could not load the library.');
+    if (!data) performance.mark('sessiongraph:library-ready');
+    for (const session of next.sessions) session.checkout = checkouts.get(session.directory);
     libraryOpening.close();
     const previous = data, previousSelected = selectedID ? sessionsByID.get(selectedID) : undefined;
     const preserve = Boolean(previous && graph.nodes.length);
@@ -458,7 +482,11 @@ async function load(background = false) {
       // Let the session list paint before allocating WebGL and compiling shaders.
       requestAnimationFrame(() => { window.setTimeout(() => void initializeScene(), 0); });
     }
-    if (previous && preferences.grouping === graphGrouping && JSON.stringify(previous.sessions) === JSON.stringify(next.sessions) && JSON.stringify(previous.projects) === JSON.stringify(next.projects)) { renderGraphMessage(); return; }
+    if (previous && preferences.grouping === graphGrouping && JSON.stringify(previous.sessions) === JSON.stringify(next.sessions) && JSON.stringify(previous.projects) === JSON.stringify(next.projects)) {
+      next.sessions = previous.sessions;
+      if (!sceneLoading) void enrichCheckouts(next);
+      renderGraphMessage(); return;
+    }
     timelineClient.clear();
     sessionsByID = new Map(data.sessions.map((session) => [session.id, session]));
     $<HTMLSelectElement>('#source').innerHTML = '<option value="">All sources</option>' + (data.sources || []).map((s) => `<option value="${escape(s.id)}">${escape(s.name)} · ${s.sessions.toLocaleString()}</option>`).join('');
@@ -476,6 +504,7 @@ async function load(background = false) {
       if (selected?.archived) includeArchived = true;
     }
     updateFilters(!preserve, preserve);
+    if (!sceneLoading) void enrichCheckouts(next);
     if (selectedID && !previous) selectSession(selectedID);
     else if (selectedID) {
       const selected = sessionsByID.get(selectedID);

@@ -24,19 +24,29 @@ export const EVENT_SCHEMA = `CREATE TABLE IF NOT EXISTS timeline_items (
     derived_version INTEGER);`;
 
 /** Replaces a session's events. Callers add items in order, then finish to record coverage. */
-export function eventWriter(db: DatabaseSync, id: string) {
-  db.prepare('DELETE FROM timeline_items WHERE session_id=?').run(id);
+export function eventWriter(db: DatabaseSync, id: string, reusePrefix = false) {
+  let next = 0, keeping = reusePrefix;
+  function replaceTail() {
+    db.prepare('DELETE FROM timeline_items WHERE session_id=? AND ordinal>=?').run(id, next);
+    keeping = false;
+  }
+  if (!keeping) replaceTail();
   const insert = db.prepare('INSERT OR IGNORE INTO timeline_items VALUES (?,?,?,?,?,?,?,?,?,?,?)');
   let partial = false, legacy = false;
   return {
-    message(message: ImportedMessage) { legacy ||= !message.events; },
+    message(message: ImportedMessage, unchanged = false) {
+      legacy ||= !message.events;
+      if (keeping && !unchanged) replaceTail();
+    },
     add(item: TimelineItem) {
       partial ||= Boolean(item.partial);
+      if (keeping) { next = item.ordinal + 1; return; }
       const preview = (item.text || item.input || item.output || item.name).replace(/\s+/g, ' ').slice(0, 180);
       insert.run(id, item.id, item.messageID, item.ordinal, item.kind, item.role || null, item.time, item.callID || null, item.name, preview, JSON.stringify(item));
     },
     /** `derivedVersion` marks the session's derived tables as current; null leaves them pending. */
     finish(derivedVersion: number | null = null) {
+      if (keeping) replaceTail();
       const note = [legacy ? 'Some items were reconstructed from an older flattened import; tool inputs/results cannot be paired there. Refresh sources to import structured events.' : '', partial ? 'Some event content is missing, unsupported, redacted, or source-truncated.' : ''].filter(Boolean).join(' ');
       db.prepare('INSERT OR REPLACE INTO timeline_coverage (session_id, partial, note, revision, derived_version) VALUES (?,?,?,?,?)')
         .run(id, Number(partial || legacy), note || null, randomUUID(), derivedVersion);

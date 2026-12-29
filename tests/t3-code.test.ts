@@ -15,6 +15,20 @@ import { addText, blankMessage, blankSession, digest } from '../server/adapters/
 import { sessionMatchesSource, visibleSessions } from '../src/session-links';
 
 const at = '2026-11-03T12:00:00.000Z';
+test('folded provider usage fills missing T3 totals once and leaves raw histories intact', () => {
+  const provider = { ...blankSession('opencode', 'p'), tokens: 100, coverage: { history: 'complete' as const } };
+  const other = { ...provider, id: 'codex:q', source: 'codex', tokens: 25 };
+  const thread = { ...blankSession('t3-code', 'thread'), linkedSessionIDs: [provider.id, provider.id, other.id],
+    coverage: provider.coverage, activity: { firstMessageAt: 1, lastMessageAt: 2, userMessages: 1, untimedUserMessages: 0 } };
+  const [visible] = visibleSessions([thread, provider, other]);
+  assert.equal(visible.tokens, 125);
+  assert.equal(visible.usage?.partial, false);
+  assert.equal(thread.tokens, null);
+  assert.equal(visibleSessions([thread, provider])[0].usage?.partial, true);
+  assert.equal(visibleSessions([{ ...thread, tokens: 30 }, provider, other])[0].tokens, 30);
+  const ambiguous = visibleSessions([thread, { ...thread, id: 't3-code:second' }, provider, other]);
+  assert.deepEqual(ambiguous.map(s => s.tokens), [null, null, 100, 25]);
+});
 async function fixture(run: (path: string, db: DatabaseSync) => Promise<void>) {
   const root = await mkdtemp(join(tmpdir(), 'sessiongraph-t3-'));
   const old = process.env.SESSIONGRAPH_T3_CODE_HISTORY_DIR;

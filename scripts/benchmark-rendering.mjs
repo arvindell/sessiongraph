@@ -66,7 +66,7 @@ try {
     const libraryGate = Promise.withResolvers();
     let indexing = verify;
     if (verify) {
-      await page.route(`${origin}/api/sessiongraph`, async route => { await libraryGate.promise; await route.fallback(); });
+      await page.route(url => url.pathname === '/api/sessiongraph', async route => { await libraryGate.promise; await route.fallback(); });
       await page.route(`${origin}/api/sessiongraph/search/status`, route => route.fulfill({
         json: { indexed: indexing ? 0 : fixture.sessions.length, total: fixture.sessions.length, active: indexing },
       }));
@@ -109,6 +109,8 @@ try {
       console.log('Verified: opening screen, background indexing progress, search access, and completion.');
     }
     const initialListMs = await page.evaluate(() => window.__listReady);
+    const sceneReadyMs = await page.evaluate(() => performance.getEntriesByName('sessiongraph:scene-ready')[0]?.startTime);
+    if (verify && !process.env.PERF_BASELINE) assert.ok(sceneReadyMs > 0, 'startup reaches scene initialization');
     const cdp = await context.newCDPSession(page);
     await cdp.send('Performance.enable');
     const metrics = async () => Object.fromEntries((await cdp.send('Performance.getMetrics')).metrics.map(({ name, value }) => [name, value]));
@@ -208,7 +210,7 @@ try {
     await page.click('.publishing-dialog [aria-label="Close sharing"]');
     if (verify) await page.waitForSelector('.publishing-preview canvas', { state: 'detached' });
     assert.deepEqual(errors, []);
-    const sample = { initialListMs, deepList, previewOpenMs, previewChangesMs, search: { ...search, taskMs: (afterSearch.TaskDuration - beforeSearch.TaskDuration) * 1000, layoutMs: (afterSearch.LayoutDuration - beforeSearch.LayoutDuration) * 1000 }, scene };
+    const sample = { initialListMs, sceneReadyMs, deepList, previewOpenMs, previewChangesMs, search: { ...search, taskMs: (afterSearch.TaskDuration - beforeSearch.TaskDuration) * 1000, layoutMs: (afterSearch.LayoutDuration - beforeSearch.LayoutDuration) * 1000 }, scene };
     samples.push(sample);
     console.log(`Run ${run + 1}/${runs}: first list ${initialListMs.toFixed(1)} ms; oldest ${deepList.ms.toFixed(1)} ms / ${deepList.cards} cards; search ${sample.search.taskMs.toFixed(1)} ms / ${search.added} added rows`);
     await context.close();
@@ -221,6 +223,7 @@ const stats = values => {
 };
 const summary = {
   initialListMs: stats(samples.map(s => s.initialListMs)),
+  sceneReadyMs: samples.every(s => s.sceneReadyMs) ? stats(samples.map(s => s.sceneReadyMs)) : undefined,
   oldestSessionMs: stats(samples.map(s => s.deepList.ms)),
   mountedSessionCards: stats(samples.map(s => s.deepList.cards)),
   searchScrollTaskMs: stats(samples.map(s => s.search.taskMs)),

@@ -263,7 +263,10 @@ export function deriveHistory(
 ) {
   const id = session.id;
   clear(db, id, !options.events);
-  const writer = options.events ? eventWriter(db, id) : undefined;
+  // Byte-identical messages with unchanged ordinals form a reusable prefix.
+  // Calls, usage and turn aggregates still need the full ordered context.
+  let prefix = Boolean(options.indexed?.size);
+  const writer = options.events ? eventWriter(db, id, prefix) : undefined;
   const fact = statement(
     db,
     `INSERT OR REPLACE INTO message_facts (session_id, message_id, ordinal, time, role, kind, error, prompt, turn, inherited, native_turn_id,
@@ -298,11 +301,13 @@ export function deriveHistory(
     turns: Turn[] = [];
   const nativeTurns = new Map<string, Turn>();
   let ordinal = 0,
+    messageIndex = 0,
     order = 0,
     turn: Turn | undefined;
   for (const row of rows) {
     const message = JSON.parse(String(row.data)) as ImportedMessage;
-    writer?.message(message);
+    prefix &&= row.ordinal === messageIndex++ && Boolean(options.indexed?.has(Number(row.rowid)));
+    writer?.message(message, prefix);
     const time = message.eventOnly ? null : messageTime(message.time);
     // A recorded fork boundary decides; otherwise only non-forks are known to own every message.
     const inherited = message.inherited === true ? 1 : message.inherited === false ? 0 : session.forkID ? null : 0;
@@ -345,7 +350,7 @@ export function deriveHistory(
     const meta = message.metadata;
     const events = normalizedEvents(message, id);
     const kinds = [...new Set(events.map(event => event.kind))];
-    fact.run(
+    if (!prefix) fact.run(
       id,
       message.id,
       Number(row.ordinal ?? 0),
@@ -444,7 +449,7 @@ export function deriveHistory(
         time
       )
     );
-    (message.attachments || []).forEach((file, i) =>
+    if (!prefix) (message.attachments || []).forEach((file, i) =>
       attachment.run(
         id,
         message.id,

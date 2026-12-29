@@ -57,8 +57,8 @@ async function inspect(directory: string): Promise<Checkout | undefined> {
 }
 
 /** Resolve only saved working directories. Git reads local metadata; it never contacts remotes. */
-export async function annotateGitCheckouts(sessions: Session[], { fresh = false, verifyOrigin = false } = {}) {
-  const directories = [...new Set(sessions.map(session => session.directory))].filter(path => isAbsolute(path) && !/^[\\/]{2}/.test(path));
+export async function resolveCheckouts(paths: string[], { fresh = false, verifyOrigin = false } = {}) {
+  const directories = [...new Set(paths)].filter(path => isAbsolute(path) && !/^[\\/]{2}/.test(path));
   const results = new Map<string, Checkout>();
   let index = 0;
   await Promise.all(Array.from({ length: Math.min(8, directories.length) }, async () => {
@@ -80,5 +80,10 @@ export async function annotateGitCheckouts(sessions: Session[], { fresh = false,
       if (checkout) results.set(directory, checkout);
     }
   }));
+  return results;
+}
+
+export async function annotateGitCheckouts(sessions: Session[], options?: Parameters<typeof resolveCheckouts>[1]) {
+  const results = await resolveCheckouts(sessions.map(session => session.directory), options);
   return sessions.map(session => ({ ...session, checkout: results.get(session.directory) }));
 }

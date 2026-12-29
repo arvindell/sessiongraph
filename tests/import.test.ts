@@ -12,6 +12,26 @@ import { claudeMessages } from '../server/adapters/claude';
 import type { Candidate, SessionAdapter } from '../server/adapters/types';
 import { codexAdapter } from '../server/adapters/codex';
 
+test('streaming replacement keeps the stable timeline prefix and rebuilds edited and removed tails', t => {
+  const store = new SessionGraphStore(':memory:');
+  t.after(() => store.close());
+  const candidate = { session: blankSession('test', 'stream'), revision: '1', locator: {} };
+  const turn = (id: string, text: string) => ({ ...blankMessage(id, 1, 'user'), fragments: [{ kind: 'You' as const, text, time: 1 }] });
+  const a = turn('a', 'First'), b = turn('b', 'Second'), c = turn('c', 'Third');
+  store.upsert(candidate);
+  store.replace(candidate, [a, b], false);
+  store.db.exec(`CREATE TRIGGER protect_prefix BEFORE DELETE ON timeline_items WHEN old.message_id='a'
+    BEGIN SELECT RAISE(ABORT, 'unexpected prefix rewrite'); END;`);
+  const previews = () => store.db.prepare('SELECT preview FROM timeline_items ORDER BY ordinal').all().map(row => row.preview);
+  store.replace(candidate, [a, b, c], false);
+  assert.deepEqual(previews(), ['First', 'Second', 'Third']);
+  store.replace(candidate, [a, turn('b', 'Changed'), c], false);
+  assert.deepEqual(previews(), ['First', 'Changed', 'Third']);
+  store.replace(candidate, [a], false);
+  assert.deepEqual(previews(), ['First']);
+  assert.equal(store.getSession(candidate.session.id)?.activity?.userMessages, 1);
+});
+
 test('a suspended importer cannot overwrite the next owner’s snapshot or coverage after takeover', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'sg-takeover-'));
   const first = new SessionGraphStore(join(dir, 'library.db')), second = new SessionGraphStore(first.path);

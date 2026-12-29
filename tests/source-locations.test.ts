@@ -5,6 +5,13 @@ import { saveSourceLocation, sourceLocationOption } from '../src/source-location
 
 const source: SourceStatus = { id: 'codex', name: 'Codex', available: true, selected: true, description: 'Local history', capabilities: { history: true, forks: true, children: true, files: true }, sessions: 2, path: null, pathSupported: true, pathHint: 'Codex home containing sessions/.' };
 
+test('broad search is explicit and limited to Claude automatic locations', () => {
+  const claude = { ...source, id: 'claude-code', name: 'Claude Code' };
+  assert.match(sourceLocationOption(claude), /Search this computer/);
+  assert.doesNotMatch(sourceLocationOption({ ...claude, path: '/custom' }), /Search this computer/);
+  assert.doesNotMatch(sourceLocationOption(source), /Search this computer/);
+});
+
 test('history paths, source names, and path hints are escaped instead of interpreted as markup', () => {
   const html = sourceLocationOption({ ...source, name: 'Codex"><img src=x>', path: '/archive/" onfocus="bad', pathHint: '<script>bad</script>' });
   assert.doesNotMatch(html, /<img|<script| onfocus="bad/);

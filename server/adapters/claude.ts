@@ -74,7 +74,7 @@ const activeHome = () => context.getStore()?.activeHome || activeClaudeHome();
 // Keep only small metadata, never a library of parsed transcript contents.
 const metadata = new Map<string, { revision: string; info?: SDKSessionInfo; partial: boolean }>();
 const sdkClaudeAdapter: SessionAdapter = {
-  id: 'claude-code', name: 'Claude Code', description: 'Computer-wide local CLI and VS Code history · all projects and subagent transcripts',
+  id: 'claude-code', name: 'Claude Code', description: 'Local CLI and VS Code history · projects and subagent transcripts',
   capabilities: { history: true, forks: true, children: true, files: true },
   async detect() { for (const home of homes()) if ((await lstat(join(home, 'projects')).catch(() => undefined))?.isDirectory()) return true; return false; },
   async discover() {
@@ -97,9 +97,9 @@ const sdkClaudeAdapter: SessionAdapter = {
       } catch { unreadable++; }
     }
     for (const [id, file] of files) {
-      let info;
+      let info, rev;
       try {
-        const rev = await revision(file.path);
+        rev = await revision(file.path);
         let cached = metadata.get(file.path);
         if (!cached || cached.revision !== rev) {
           const transcript = await claudeTranscript(file.path, rev);
@@ -112,8 +112,7 @@ const sdkClaudeAdapter: SessionAdapter = {
       } catch { unreadable++; continue; }
       if (!info) continue;
       const s = { ...blankSession('claude-code', info.sessionId, info.cwd), title: info.customTitle || info.summary || info.firstPrompt || 'Untitled session', created: info.createdAt || info.lastModified, updated: info.lastModified, provider: 'anthropic', agent: 'Claude Code', nativeResume: !sourcePath('claude-code') && file.home === resolve(activeHome()) };
-      try { sessions.push({ session: s, revision: await revision(file.path), locator: { path: file.path, dir: info.cwd || '' } }); }
-      catch { unreadable++; continue; }
+      sessions.push({ session: s, revision: rev, locator: { path: file.path, dir: info.cwd || '' } });
       let children;
       try { if (!(await lstat(file.children)).isDirectory()) continue; children = await readdir(file.children, { withFileTypes: true }); }
       catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') unreadable++; continue; }
@@ -190,8 +189,7 @@ export function createClaudeAdapter(locations = claudeLocations, currentHome = a
   const combined = combineAdapters([sdkClaudeAdapter, exportedClaudeAdapter]);
   return { ...combined,
     async detect() {
-      // Source lists must stay fast: reuse the last computer-wide slice.
-      // Imports (discover) continue the search.
+      // Availability checks only need one usable home.
       const found = await locations(true);
       // A pending search must remain selectable even before the first home is
       // found, so subsequent imports can continue searching and show warnings.

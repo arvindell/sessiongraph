@@ -49,8 +49,9 @@ imports can restore the sessions. This is logical deletion, not guaranteed secur
 erasure of SQLite free pages, WAL files, disk snapshots, or backups. See
 [deletion details](docs/cli.md#delete-imported-history).
 
-Claude Code discovery searches accessible folders across the computer by default,
-including other users' readable history locations and mounted drives. The search
+Claude Code discovery checks the default home and remembered locations, including
+previous imports. **Search this computer** also checks other users' readable history
+locations and mounted drives, and remembers matching homes in the local library. The search
 reads directory names and filesystem metadata; conversations are read only when
 Claude Code is selected for import. No permissions are changed and no administrator
 access is requested. A saved custom source path or `CLAUDE_CONFIG_DIR` restricts

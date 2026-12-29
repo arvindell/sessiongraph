@@ -14,6 +14,8 @@ export function sourceLocationContents(source: SourceStatus, options: LocationOp
       <label>History path<input class="source-path" aria-label="${escape(source.name)} history path" value="${escape(source.path || '')}" placeholder="Automatic — paste an absolute path to override" spellcheck="false" autocomplete="off"/></label>
       <div class="source-location-actions">${options.desktop ? '<button type="button" class="secondary-button source-browse">Browse…</button>' : ''}<button type="submit" class="secondary-button">Save path</button><button type="button" class="text-button source-automatic">Automatic</button></div>
       <p class="source-location-note">Applies to this harness. Automatic restores default discovery. Takes effect on the next import.</p>
+      ${source.id === 'claude-code' && !source.path ? `<p class="source-location-note">Search includes mounted drives and other users’ readable folders. Found homes are remembered for future Claude imports.</p>
+      <button type="button" class="secondary-button claude-search">Search this computer</button>` : ''}
     </fieldset></form><p class="source-location-status" role="status"></p></details>` : ''}`;
 }
 
@@ -32,9 +34,39 @@ export async function saveSourceLocation(source: string, path: string | null, si
 /** Shared by onboarding and Settings; unsaved source checkboxes stay untouched. */
 export function createSourceLocations(container: HTMLElement, options: { settings?: boolean; busy: (value: boolean) => void }) {
   const events = new AbortController(), desktop = isTauri();
+  let activeSearch: AbortController | undefined;
   let locked = false, busy = false;
   const controls = () => container.querySelectorAll<HTMLFieldSetElement>('.source-location-form fieldset').forEach(fieldset => { fieldset.disabled = locked || busy; });
   function status(row: HTMLElement, text: string) { row.querySelector<HTMLElement>('.source-location-status')!.textContent = text; }
+  async function search(row: HTMLElement, button: HTMLButtonElement) {
+    const dialog = row.closest('dialog');
+    if (activeSearch) { activeSearch.abort(); return; }
+    const controller = activeSearch = new AbortController();
+    const stop = () => controller.abort();
+    dialog?.addEventListener('close', stop, { once: true });
+    button.textContent = 'Stop search';
+    status(row, 'Searching for Claude homes…');
+    try {
+      while (container.contains(button)) {
+        const result = await requestLocal<{ count: number; pending: boolean; warnings: string[] }>(
+          '/api/sessiongraph/sources/claude-search', 'Claude search failed.', {
+            method: 'POST', headers: { 'X-SessionGraph-Action': 'claude-search' },
+            signal: AbortSignal.any([events.signal, controller.signal, AbortSignal.timeout(10_000)]),
+          });
+        if (!container.contains(button)) return;
+        const count = `${result.count} Claude ${result.count === 1 ? 'home' : 'homes'} found.`;
+        status(row, `${count} ${result.pending ? 'Searching…' : `${result.count ? 'Select Claude Code to import. ' : ''}${result.warnings.join(' ')}`}`);
+        if (!result.pending) break;
+        await new Promise(resolve => setTimeout(resolve, 1050));
+      }
+    } catch {
+      if (container.contains(button)) status(row, controller.signal.aborted ? 'Search stopped. Found homes are remembered.' : 'Claude search failed. Try again.');
+    } finally {
+      activeSearch = undefined;
+      dialog?.removeEventListener('close', stop);
+      button.textContent = 'Search this computer';
+    }
+  }
   async function save(row: HTMLElement, path: string | null) {
     if (locked || busy) return;
     if (path !== null && !path.trim()) { status(row, 'Enter a history path, or choose Automatic.'); return; }
@@ -66,9 +98,13 @@ export function createSourceLocations(container: HTMLElement, options: { setting
     void save(row, row.querySelector<HTMLInputElement>('.source-path')!.value);
   }, { signal: events.signal });
   container.addEventListener('click', async event => {
-    const button = (event.target as HTMLElement).closest<HTMLButtonElement>('.source-automatic, .source-browse');
+    const button = (event.target as HTMLElement).closest<HTMLButtonElement>('.source-automatic, .source-browse, .claude-search');
     if (!button || locked || busy) return;
     const row = button.closest<HTMLElement>('.source-setting')!;
+    if (button.matches('.claude-search')) {
+      void search(row, button);
+      return;
+    }
     if (button.matches('.source-automatic')) { void save(row, null); return; }
     busy = true; controls(); options.busy(true);
     try {

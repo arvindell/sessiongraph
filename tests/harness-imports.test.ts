@@ -175,6 +175,24 @@ test('SQLite import failures retain saved messages and coverage instead of repla
   } finally { store.close(); closeSqliteSnapshots(); db.close(); }
 }));
 
+test('Hermes transcript revisions isolate changed histories and pin the latest snapshot', async () => fixture('hermes', async (root, adapter) => {
+  const db = new DatabaseSync(join(root, 'state.db'));
+  try {
+    db.exec(`CREATE TABLE sessions(id TEXT PRIMARY KEY, started_at REAL, transcript_revision INTEGER);
+      CREATE TABLE messages(id INTEGER, session_id TEXT, role TEXT, content TEXT, timestamp REAL);
+      INSERT INTO sessions VALUES ('a', 1700000000, 1), ('b', 1700000000, 1);
+      INSERT INTO messages VALUES (1, 'a', 'user', 'First', 1700000000), (2, 'b', 'user', 'Second', 1700000000)`);
+    const first = await adapter.discover();
+    db.exec("UPDATE messages SET content='Revised' WHERE session_id='a'; UPDATE sessions SET transcript_revision=2 WHERE id='a'");
+    const next = await adapter.discover();
+    assert.equal(next.sessions.length, 2);
+    assert.notEqual(first.sessions[0].revision, next.sessions[0].revision);
+    assert.equal(first.sessions[1].revision, next.sessions[1].revision);
+    assert.equal((await adapter.read(next.sessions[1])).messages[0].fragments[0].text, 'Second');
+    assert.equal((await adapter.read(next.sessions[0])).messages[0].fragments[0].text, 'Revised');
+  } finally { db.close(); closeSqliteSnapshots(); }
+}));
+
 test('Hermes preserves plain JSON-looking text and decodes only native marked structured content', async () => fixture('hermes', async (root, adapter) => {
   const db = new DatabaseSync(join(root, 'state.db')), store = new SessionGraphStore(':memory:');
   try {
@@ -247,6 +265,24 @@ test('nested SQLite queries share a bounded per-session read budget', async () =
   const found = await adapter.discover();
   assert.equal(reads, 30); assert.deepEqual(found.blocked, ['fixture:native']);
   assert.equal(found.sessions.length, 0);
+}));
+
+test('Cursor keeps inline histories stable and detects in-place external bubble edits', async () => fixture('cursor', async root => {
+  const path = join(root, 'state.vscdb'), db = new DatabaseSync(path);
+  try {
+    db.exec('CREATE TABLE cursorDiskKV(key TEXT PRIMARY KEY, value TEXT)');
+    const put = db.prepare('INSERT OR REPLACE INTO cursorDiskKV VALUES (?, ?)');
+    for (const composerId of ['a', 'b']) put.run(`composerData:${composerId}`, JSON.stringify({
+      composerId, createdAt: at, conversation: [{ bubbleId: '1', type: 2, text: 'Initial' }],
+    }));
+    put.run('bubbleId:b:1', JSON.stringify({ text: 'First' }));
+    const before = discoverComposers(path);
+    put.run('bubbleId:b:1', JSON.stringify({ text: '', thinking: 'Recorded reasoning' }));
+    const after = discoverComposers(path);
+    assert.equal(before.sessions[0].revision, after.sessions[0].revision);
+    assert.notEqual(before.sessions[1].revision, after.sessions[1].revision);
+    assert.ok(readComposer(after.sessions[1]).messages[0].events?.some(e => e.kind === 'reasoning' && e.text === 'Recorded reasoning'));
+  } finally { db.close(); closeSqliteSnapshots(); }
 }));
 
 test('legacy Cursor inline, mapped and separate bubbles retain original dates and stable native IDs', async () => fixture('cursor', async root => {

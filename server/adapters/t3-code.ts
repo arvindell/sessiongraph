@@ -69,7 +69,7 @@ function projectRoots(db: DatabaseSync, ids: string[]): Map<string, string> {
 function aggregates(db: DatabaseSync, table: string, ids: string[], preferred = 'updated_at'): Map<string, [number, string]> {
   const result = new Map<string, [number, string]>();
   if (!hasTable(db, table)) return new Map();
-  const names = new Set(db.prepare(`PRAGMA table_info(${table})`).all().map(row => String(row.name)));
+  const names = columns(db, table);
   const latest = names.has(preferred) ? preferred : 'updated_at';
   for (const batch of batches(ids)) {
     const placeholders = batch.map(() => '?').join(',');
@@ -297,8 +297,8 @@ function readV2(db: DatabaseSync, candidate: Candidate, cursor?: string) {
   for (const row of iterate(db, `SELECT turn_item_id, ordinal, type, status, ${names.has('run_id') ? 'run_id' : 'NULL AS run_id'}, length(CAST(payload_json AS BLOB)) AS payloadBytes,
     CASE WHEN length(CAST(payload_json AS BLOB))<=? THEN payload_json END AS payload_json
     FROM orchestration_v2_projection_turn_items
-    WHERE thread_id=? AND (ordinal>? OR (ordinal=? AND turn_item_id>?))
-    ORDER BY ordinal, turn_item_id LIMIT ?`, MAX_ITEM_JSON, candidate.locator.threadID, ordinal, ordinal, id, PAGE + 1)) {
+    WHERE thread_id=? AND (ordinal, turn_item_id) > (?, ?)
+    ORDER BY ordinal, turn_item_id LIMIT ?`, MAX_ITEM_JSON, candidate.locator.threadID, ordinal, id, PAGE + 1)) {
     rows.push(row);
     bytes += typeof row.payload_json === 'string' ? Buffer.byteLength(row.payload_json) : 0;
     if (bytes >= 8_000_000) break;

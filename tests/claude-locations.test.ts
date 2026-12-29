@@ -5,10 +5,54 @@ import { mkdir, mkdtemp, opendir, rm, symlink, writeFile } from 'node:fs/promise
 import type { Dir } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { computerRoots, createClaudeLocationScanner, excludedScanPaths } from '../server/adapters/claude-locations';
+import { claudeLocations, computerRoots, createClaudeLocationScanner, excludedScanPaths, searchClaudeHomes } from '../server/adapters/claude-locations';
 import { createClaudeAdapter } from '../server/adapters/claude';
 import { Importer } from '../server/importer';
 import { SessionGraphStore } from '../server/store';
+import { blankSession } from '../server/adapters/common';
+import { withSourcePaths } from '../server/source-paths';
+
+test('explicit search respects pinned overrides and persists new homes across restarts', async t => {
+  const root = await fixture(t), db = join(root, 'library.sqlite'), home = join(root, 'archive', '.claude');
+  await mkdir(join(home, 'projects'), { recursive: true });
+  const store = new SessionGraphStore(db);
+  try {
+    store.setting('sourceRoots', { 'claude-code': { HOME: root, CLAUDE_CONFIG_DIR: home } });
+    const blocked = await searchClaudeHomes(store, async () => assert.fail('unexpected scan'));
+    assert.match(blocked.warnings.join(' '), /CLAUDE_CONFIG_DIR/);
+    store.setting('sourceRoots', { 'claude-code': { HOME: root } });
+    const result = await searchClaudeHomes(store, async () => [root]);
+    assert.deepEqual(result, { count: 1, pending: false, warnings: [] });
+  } finally { store.close(); }
+  const reopened = new SessionGraphStore(db);
+  t.after(() => reopened.close());
+  assert.deepEqual(reopened.setting('claudeHomes'), [home]);
+});
+
+test('ordinary Claude discovery checks default, saved and previously imported homes only', async t => {
+  const root = await fixture(t);
+  const store = new SessionGraphStore(':memory:');
+  t.after(() => store.close());
+  store.setting('sourceRoots', { 'claude-code': { HOME: root } });
+  store.setting('claudeHomes', [join(root, 'remembered')]);
+  for (const name of ['.claude', 'remembered', 'previous', 'unrelated/.claude']) {
+    await mkdir(join(root, name, 'projects'), { recursive: true });
+  }
+  store.upsert({ session: blankSession('claude-code', 'previous'), revision: 'v1',
+    locator: { path: join(root, 'previous', 'projects', 'app', `${randomUUID()}.jsonl`) } });
+  let locations: string[] = [];
+  const adapter = withSourcePaths({ ...createClaudeAdapter(), async detect() {
+    const found = await claudeLocations();
+    locations = found.homes;
+    assert.equal(found.pending, false);
+    return true;
+  } }, store);
+  await adapter.detect();
+  assert.deepEqual(locations, ['.claude', 'remembered', 'previous'].map(name => join(root, name)));
+  store.setting('sourcePaths', { 'claude-code': join(root, 'custom') });
+  await adapter.detect();
+  assert.deepEqual(locations, [join(root, 'custom')]);
+});
 
 async function fixture(t: test.TestContext) {
   const root = await mkdtemp(join(tmpdir(), 'sessiongraph-claude-locations-'));

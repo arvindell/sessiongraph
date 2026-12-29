@@ -116,16 +116,15 @@ to the environment running SessionGraph. Imports do not start remote servers.
 
 #### Computer-wide Claude history discovery
 
-Without a saved custom path or `CLAUDE_CONFIG_DIR`, Claude discovery searches
-accessible folders across the computer, including other users' readable homes
-and mounted drives. Directory discovery reads names and filesystem metadata;
-selecting Claude Code for import reads the conversations.
+Automatic imports check `~/.claude` and remembered homes, including locations
+from previous imports. To find other homes, open **Claude Code → History
+location → Search this computer**. This searches directory names and metadata
+across mounted drives and readable user accounts. Matching homes are remembered
+for future Claude imports. Select Claude Code to import conversations.
 
-The search advances in cached, bounded passes. Keep the app running and refresh
-to continue large scans. Symlinks, `node_modules`, `.git`, and protected/virtual
-locations are skipped without administrator access or permission changes.
-**Import details** reports incomplete scans and skipped locations; missing
-locations never erase saved history.
+Keep the dialog open while searching. **Stop search** pauses the walk; start it
+again in the same app process to continue. Symlinks, `node_modules`, `.git`,
+and protected or virtual locations are skipped. Search reports unreadable locations.
 
 Set a custom path or `CLAUDE_CONFIG_DIR` to restrict discovery to one home.
 Claude's VS Code extension normally shares the CLI's `~/.claude/projects`

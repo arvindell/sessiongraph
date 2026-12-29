@@ -173,7 +173,7 @@ Use **History location** in Settings or
 `ssg sources setup <source-id> --path <history-root>`. `ssg sources --json`
 describes the expected layout. See [custom paths](cli.md#custom-paths) for common
 sources and [Claude discovery](guide.md#computer-wide-claude-history-discovery)
-for its computer-wide default.
+for optional computer-wide search.
 
 Additional sources accept
 `SESSIONGRAPH_<SOURCE_ID_UPPERCASE_WITH_UNDERSCORES>_HISTORY_DIR`, such as

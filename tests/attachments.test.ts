@@ -6,6 +6,25 @@ import { SessionGraphStore } from '../server/store';
 import { LibraryService } from '../server/library-service';
 import { blankSession } from '../server/adapters/common';
 
+test('replayed native messages retain attachments across pages without adding turns or repeated files', t => {
+  const store = new SessionGraphStore(':memory:');
+  t.after(() => store.close());
+  const candidate = { session: blankSession('test', 'replay'), revision: '1', locator: {} };
+  const message = conversationMessage({ id: 'm', role: 'user', content: 'Prompt' }, 'm');
+  const attached = { ...message, attachments: [{ name: 'photo', data: 'AQID' }] };
+  store.upsert(candidate);
+  store.beginHistory();
+  const offset = store.stageHistory([message], 0);
+  assert.equal(store.stageHistory([attached, attached], offset), 1);
+  store.finishHistory(candidate, false);
+  assert.equal(store.db.prepare('SELECT count(*) AS n FROM attachments').get()?.n, 1);
+  assert.equal(store.db.prepare('SELECT count(*) AS n FROM blobs').get()?.n, 0);
+  assert.equal(store.getSession(candidate.session.id)?.activity?.userMessages, 1);
+  store.replace(candidate, [attached, message], false);
+  assert.equal(store.db.prepare('SELECT name FROM attachments').get()?.name, 'photo');
+  assert.equal(message.attachments, undefined);
+});
+
 test('shared media formats preserve inline bytes and references across Claude, OpenAI, Pi and Google parts', () => {
   for (const content of [
     [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AQID' } }],

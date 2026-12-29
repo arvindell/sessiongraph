@@ -37,7 +37,8 @@ export function chunkPrompts(title: string, prompts: string[]) {
 }
 
 /** Fast check that a session's vectors are current; on a mismatch the indexer compares the embedded text. */
-export const semanticVersion = (session: Session) => JSON.stringify([SEMANTIC_VERSION, MODEL_KEY, session.historyRevision ?? session.revision ?? '', session.importVersion ?? 0, session.title]);
+export type SemanticSession = Pick<Session, 'id' | 'title' | 'historyRevision' | 'revision' | 'importVersion'>;
+export const semanticVersion = (session: SemanticSession) => JSON.stringify([SEMANTIC_VERSION, MODEL_KEY, session.historyRevision ?? session.revision ?? '', session.importVersion ?? 0, session.title]);
 
 /** Human prompt text from saved user message payloads, in order. */
 export function promptsFrom(rows: Iterable<Record<string, unknown>>) {
@@ -55,12 +56,12 @@ export const sessionPrompts = (db: DatabaseSync, id: string) => promptsFrom(db.p
  * Saved vectors stay valid when the model, title and chunk texts they were embedded
  * from are unchanged, even if other history (replies, tools, metadata) changed.
  */
-export function vectorsMatch(db: DatabaseSync, id: string, title: string, prompts: string[]) {
+export function vectorsMatch(db: DatabaseSync, id: string, title: string, prompts: string[] | (() => string[])) {
   const saved = db.prepare('SELECT version, model FROM semantic_sessions WHERE session_id=?').get(id);
   if (!saved || saved.model !== MODEL_KEY) return false;
   const [version, model, , , savedTitle] = JSON.parse(String(saved.version)) as unknown[];
   if (version !== SEMANTIC_VERSION || model !== MODEL_KEY || savedTitle !== title) return false;
   const texts = db.prepare('SELECT text FROM semantic_chunks WHERE session_id=? ORDER BY chunk').all(id).map((row) => String(row.text));
-  const { chunks } = chunkPrompts(title, prompts);
+  const { chunks } = chunkPrompts(title, typeof prompts === 'function' ? prompts() : prompts);
   return texts.length === chunks.length && texts.every((text, i) => text === chunks[i]);
 }

@@ -26,6 +26,10 @@ test('auto-import settings API validates writes and automatic requests cannot ch
     assert.equal(startup.autoImport, false);
     assert.equal(startup.onboarding, true);
     assert.equal(startup.sessions.length, 0);
+    assert.deepEqual(await (await fetch(`${base}/checkouts`)).json(), []);
+    assert.equal((await fetch(`${base}/sources/claude-search`)).status, 403);
+    assert.equal((await post('sources/claude-search', {})).status, 403);
+    assert.equal((await post('sources/claude-search', {}, { Origin: 'https://example.com', 'X-SessionGraph-Action': 'claude-search' })).status, 403);
     assert.ok(startup.sources.every((source: { available: boolean }) => !source.available));
     assert.equal(sourceProbes, 0, 'Boot must not detect local sources');
     assert.equal((await (await fetch(`${base}/background`)).json()).cloud, null);

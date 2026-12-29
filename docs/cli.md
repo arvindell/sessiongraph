@@ -241,9 +241,9 @@ location for one source, even before it becomes available.
 | OpenCode | Data directory or SQLite file; V1 and V2 work offline |
 
 Use `ssg sources --json` for other sources' `pathHint` values.
-Without a custom path or `CLAUDE_CONFIG_DIR`, Claude discovery searches accessible
-locations across the computer. Keep the app running and refresh to advance large
-scans, or set a path to restrict discovery. See [discovery scope and limits](guide.md#computer-wide-claude-history-discovery).
+Claude discovery checks the default and remembered homes. Use the app's
+[computer-wide search](guide.md#computer-wide-claude-history-discovery) to remember
+more homes, or set a custom path or `CLAUDE_CONFIG_DIR` to restrict discovery.
 Custom-root histories use saved-context handoffs when opened from the app.
 
 ### Delete imported history

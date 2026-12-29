@@ -115,6 +115,41 @@ export function codexRecord(raw: any, offset: number, candidate: Candidate) {
   return msg;
 }
 
+// Cache only discovery metadata. Full reads mutate the candidate's model and locator.
+const previews = new Map<string, Candidate>();
+async function preview(path: string): Promise<Candidate | undefined> {
+  const stats = await stat(path);
+  const rev = revision(path, stats);
+  const cached = previews.get(path);
+  if (cached?.revision === rev) return structuredClone(cached);
+  const first = await readJSONL(path, 0, 2_000_000, 100);
+  const meta = first.rows.find((r) => r.value.type === 'session_meta')?.value.payload;
+  if (!meta?.id || typeof meta.id !== 'string') return;
+  const session = blankSession('codex', meta.id, meta.cwd);
+  session.title = typeof meta.name === 'string' ? meta.name : 'Untitled session';
+  const source = meta.source?.subagent?.thread_spawn || meta.source?.sub_agent?.thread_spawn;
+  if (meta.source?.subagent || meta.source?.sub_agent) session.origin = 'automated';
+  const parent = meta.parent_thread_id || source?.parent_thread_id;
+  const fork = meta.forked_from_id || meta.forkedFromId;
+  Object.assign(session, { created: Date.parse(meta.timestamp) || stats.birthtimeMs || stats.mtimeMs, updated: stats.mtimeMs,
+    archived: path.includes(`${sep}archived_sessions${sep}`), provider: meta.model_provider || '', agent: 'Codex',
+    parentID: parent ? identity('codex', parent) : undefined, forkID: fork ? identity('codex', fork) : undefined });
+  const candidate = { session, locator: { path }, revision: rev };
+  for (const row of first.rows) {
+    const msg = codexRecord(row.value, row.offset, candidate);
+    if (session.title === 'Untitled session' && msg?.role === 'user') {
+      const text = msg.fragments.find((f) => f.kind === 'You')?.text;
+      if (text) session.title = text.replace(/\s+/g, ' ').slice(0, 180);
+    }
+  }
+  if (session.title === 'Untitled session') session.title = 'Codex session';
+  // A prefix cannot establish the final turn's model.
+  if (first.cursor !== undefined) session.model = 'Unknown model';
+  if (previews.size >= 20_000) previews.delete(previews.keys().next().value!);
+  previews.set(path, structuredClone(candidate));
+  return candidate;
+}
+
 export const codexAdapter: SessionAdapter = {
   id: 'codex', name: 'Codex', description: 'Local active and archived transcripts',
   capabilities: { history: true, forks: true, children: true, files: true },
@@ -127,32 +162,13 @@ export const codexAdapter: SessionAdapter = {
     let unsupported = 0;
     for (const path of paths) {
       try {
-      const stats = await stat(path);
-      const first = await readJSONL(path, 0, 2_000_000, 100);
-      const meta = first.rows.find((r) => r.value.type === 'session_meta')?.value.payload;
-      if (!meta?.id || typeof meta.id !== 'string') { unsupported++; continue; }
-      const session = blankSession('codex', meta.id, meta.cwd);
-      session.title = names.get(meta.id) || (typeof meta.name === 'string' ? meta.name : 'Untitled session');
-      const source = meta.source?.subagent?.thread_spawn || meta.source?.sub_agent?.thread_spawn;
-      if (meta.source?.subagent || meta.source?.sub_agent) session.origin = 'automated';
-      const parent = meta.parent_thread_id || source?.parent_thread_id;
-      const fork = meta.forked_from_id || meta.forkedFromId;
-      Object.assign(session, { created: Date.parse(meta.timestamp) || stats.birthtimeMs || stats.mtimeMs, updated: stats.mtimeMs, archived: path.includes(`${sep}archived_sessions${sep}`), provider: meta.model_provider || '', agent: 'Codex', parentID: parent ? identity('codex', parent) : undefined, forkID: fork ? identity('codex', fork) : undefined });
-      const candidate = { session, locator: { path }, revision: revision(path, stats) };
-      for (const row of first.rows) {
-        const msg = codexRecord(row.value, row.offset, candidate);
-        if (session.title === 'Untitled session' && msg?.role === 'user') {
-          const text = msg.fragments.find((f) => f.kind === 'You')?.text;
-          if (text) session.title = text.replace(/\s+/g, ' ').slice(0, 180);
-        }
-      }
-      if (session.title === 'Untitled session') session.title = 'Codex session';
-      // A prefix cannot establish the final turn's model. Let a full read
-      // supply it, or retain the last complete read on unchanged discovery.
-      if (first.cursor !== undefined) session.model = 'Unknown model';
-      const old = found.get(session.id);
-      const rank = (c: Candidate) => (c.session.archived ? 0 : 2) + Number(c.locator.path.endsWith('.jsonl'));
-      if (!old || rank(candidate) > rank(old) || rank(candidate) === rank(old) && session.updated > old.session.updated) found.set(session.id, candidate);
+        const candidate = await preview(path);
+        if (!candidate) { unsupported++; continue; }
+        const { session } = candidate;
+        session.title = names.get(session.nativeID!) || session.title;
+        const old = found.get(session.id);
+        const rank = (c: Candidate) => (c.session.archived ? 0 : 2) + Number(c.locator.path.endsWith('.jsonl'));
+        if (!old || rank(candidate) > rank(old) || rank(candidate) === rank(old) && session.updated > old.session.updated) found.set(session.id, candidate);
       } catch { unsupported++; }
     }
     if (unsupported) warnings.push(`Codex: Skipped ${unsupported} unreadable, oversized, or unsupported transcript files.`);

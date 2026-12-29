@@ -139,7 +139,7 @@ export function sessionValues(session: Session, locator: Record<string, string>)
   const activity = object(session.activity), usage = object(session.usage), coverage = object(session.coverage), commits = object(session.commits), diff = object(session.diff);
   // Snapshot pins are valid only during the current adapter read. Persisting one
   // rewrites every session in that database whenever a single WAL frame changes.
-  const pin = session.source === 'opencode' ? 'snapshot' : session.source === 't3-code' ? 'databaseRevision' : undefined;
+  const pin = session.source === 't3-code' ? 'databaseRevision' : 'snapshot';
   if (pin && pin in locator) { locator = { ...locator }; delete locator[pin]; }
   return {
     id: session.id, source: text(session.source) ?? '', native_id: text(session.nativeID) ?? '',

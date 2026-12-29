@@ -43,7 +43,12 @@ const hermes: DatabaseHarness = {
   id: 'hermes', name: 'Hermes Agent', version: 4,
   paths: async () => (await historyFiles(harnessRoots('hermes', () => [envHome('HERMES_HOME', '.hermes')])(), p => p === 'state.db' || /^profiles\/[^/]+\/state\.db$/.test(p),
     dir => dir === 'profiles' || /^profiles\/[^/]+$/.test(dir))).files,
-  table: 'sessions', key: 'id', fields: ['id', 'title', 'cwd', 'model', 'billing_provider', 'started_at', 'last_activity_at', 'parent_session_id', 'source', 'model_config', 'archived', 'message_count', ...usageColumns],
+  table: 'sessions', key: 'id', fields: ['id', 'title', 'cwd', 'model', 'billing_provider', 'started_at', 'last_activity_at', 'parent_session_id', 'source', 'model_config', 'archived', 'message_count', 'transcript_revision', ...usageColumns],
+  marker(db, row) {
+    if (row.transcript_revision == null) return;
+    // Billing can settle after the transcript stops changing.
+    return hasTable(db, 'session_model_usage') ? rows(db, 'session_model_usage', usageColumns, ['session_id', row.id]) : [];
+  },
   parse(db, r) {
     const messages = rows(db, 'messages', ['id', 'message_uid', 'role', 'content', 'timestamp', 'tool_call_id', 'tool_calls', 'tool_name', '_compressed_summary'], ['session_id', r.id], 'id').map(m => {
       if (m._compressed_summary) return recordEvent(m, text(m.message_uid) || nativeText(m.id), 'Context summary', seconds(m.timestamp), m.content);

@@ -77,6 +77,7 @@ export async function installDemoRoutes(page, options = {}) {
     const session = sessions.find(s => s.id === decodeURIComponent(parts[4] || ''));
     let body;
     if (url.pathname === '/api/sessiongraph') body = data;
+    else if (url.pathname === '/api/sessiongraph/checkouts') body = [];
     else if (url.pathname === '/api/sessiongraph/settings') { Object.assign(data, route.request().postDataJSON()); body = { saved: true }; }
     else if (url.pathname === '/api/sessiongraph/search/status') body = { indexed: sessions.length, total: sessions.length, active: false };
     else if (url.pathname === '/api/sessiongraph/search') {

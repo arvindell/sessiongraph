@@ -262,6 +262,7 @@ export class SessionGraphStore {
     if (!dryRun) {
       pinSourceRoots(this, [], sources);
       this.setting('selected', this.selected().filter(source => !sources.includes(source)));
+      if (sources.includes('claude-code')) this.db.exec("DELETE FROM settings WHERE key='claudeHomes'");
       this.setting('sourcePaths', Object.fromEntries(Object.entries(this.setting<Record<string, string>>('sourcePaths') || {}).filter(([source]) => !sources.includes(source))));
       // Foreign keys cascade to messages, events, coverage, commits, PRs, derived facts and embeddings;
       // triggers remove keyword index rows. Attachment bytes go once nothing references them.
@@ -418,7 +419,7 @@ export class SessionGraphStore {
     const replace = this.db.prepare('UPDATE staged_messages SET ordinal=?,data=?,time=?,is_user=? WHERE id=?');
     const variant = this.db.prepare('INSERT OR IGNORE INTO staged_variants VALUES (?,?,?)');
     const payload = (message: ImportedMessage) => fingerprint([message.role, message.time, message.fragments, message.events,
-      message.files, message.tools, message.snapshots, message.locations, message.eventOnly]);
+      message.files, message.tools, message.snapshots, message.locations, message.eventOnly, message.attachments]);
     this.db.exec('BEGIN');
     try {
       for (const source of messages) {
@@ -427,6 +428,15 @@ export class SessionGraphStore {
         const row = previous.get(message.id);
         if (row) {
           const saved = JSON.parse(String(row.data)) as ImportedMessage;
+          // Replays may add files to a previously text-only turn. Preserve the
+          // primary snapshot's order, including intentional repeated attachments.
+          const primary = replaceDuplicates ? { ...message } : saved;
+          const other = replaceDuplicates ? saved : message;
+          if (other.attachments?.length) {
+            const known = new Set(primary.attachments?.map(file => fingerprint(file)));
+            const extra = other.attachments.filter(file => !known.has(fingerprint(file)));
+            if (extra.length) primary.attachments = [...primary.attachments ?? [], ...extra];
+          }
           // A native ID can recur in retained snapshots with different content.
           // Keep every distinct payload without manufacturing extra user turns.
           const savedHash = payload(saved), incomingHash = payload(message);
@@ -435,7 +445,7 @@ export class SessionGraphStore {
             variant.run(message.id, replaceDuplicates ? savedHash : incomingHash, JSON.stringify(retained));
           }
           if (replaceDuplicates) {
-            replace.run(offset++, JSON.stringify(message), message.eventOnly ? null : messageTime(message.time), Number(isUserMessage(message)), message.id);
+            replace.run(offset++, JSON.stringify(primary), message.eventOnly ? null : messageTime(message.time), Number(isUserMessage(message)), message.id);
             continue;
           }
           if (message.usage) saved.usage = saved.usage ? mergeUsage(saved.usage, message.usage) : message.usage;
@@ -486,7 +496,7 @@ export class SessionGraphStore {
       if (partial && protectedHistory && this.db.prepare(`SELECT 1 FROM messages m
         WHERE m.session_id=? AND NOT EXISTS (SELECT 1 FROM staged_messages WHERE id=m.id) LIMIT 1`).get(s.id))
         throw new Error('Incomplete read omitted saved messages. Run sync again.');
-      const keepVectors = vectorsMatch(this.db, s.id, s.title,
+      const keepVectors = vectorsMatch(this.db, s.id, s.title, () =>
         promptsFrom(iterate(this.db, `SELECT data FROM staged_messages WHERE is_user=1 ORDER BY ordinal ${reverse ? 'DESC' : 'ASC'}`)));
       const replacedBlobs = statement(this.db, 'SELECT DISTINCT sha256 FROM attachments WHERE session_id=? AND sha256 IS NOT NULL').all(s.id).map((row) => String(row.sha256));
       // During streaming, keep byte-identical rows and their expensive FTS
@@ -495,7 +505,7 @@ export class SessionGraphStore {
       const ordinal = reverse ? '(SELECT count(*)-1 FROM staged_messages)-ordinal' : 'ordinal';
       const current = statement(this.db, 'SELECT derived_version FROM timeline_coverage WHERE session_id=?').get(s.id);
       let indexed: Set<number> | undefined;
-      if (current?.derived_version === DERIVED_VERSION) {
+      if (current?.derived_version === DERIVED_VERSION && previous?.forkID === s.forkID) {
         this.db.prepare(`DELETE FROM messages WHERE session_id=? AND NOT EXISTS (
           SELECT 1 FROM staged_messages WHERE id=messages.id AND ${ordinal}=messages.ordinal
             AND time IS messages.time AND is_user=messages.is_user AND data=messages.data)`).run(s.id);

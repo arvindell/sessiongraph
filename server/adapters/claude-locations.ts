@@ -1,6 +1,7 @@
 import { lstat, opendir } from 'node:fs/promises';
-import { basename, dirname, join, resolve } from 'node:path';
-import { sourceEnv, sourceHome, sourcePath } from '../source-paths';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { pinnedSourceEnvironment, sourceEnv, sourceHome, sourceLibrary, sourcePath } from '../source-paths';
+import type { SessionGraphStore } from '../store';
 import { claudeSessionID } from './claude-transcripts';
 
 export interface ClaudeLocations {
@@ -37,7 +38,7 @@ interface ScanOptions {
   pruned?: string[];
 }
 
-const pendingWarning = 'Claude Code: Computer-wide history search is still in progress. Refresh sessions to continue; known locations are imported now.';
+const pendingWarning = 'Claude Code: Computer-wide history search is still in progress.';
 
 async function hasHistory(home: string, skipped?: Set<string>) {
   const directory = async (path: string) => {
@@ -52,8 +53,7 @@ async function hasHistory(home: string, skipped?: Set<string>) {
 
 /**
  * Directory names only: never opens settings, credentials, or arbitrary files.
- * A cached, resumable walk bounds each request without silently restricting
- * discovery to user homes. Refresh/import requests continue unfinished scans.
+ * The explicit search action advances a bounded, resumable walk.
  */
 export function createClaudeLocationScanner(options: ScanOptions) {
   const now = options.now || Date.now, openDirectory = options.openDirectory || opendir;
@@ -129,7 +129,7 @@ export function createClaudeLocationScanner(options: ScanOptions) {
   /** `reuse` answers availability checks from the last slice instead of scanning again. */
   return (reuse = false) => {
     if (job) return job;
-    // Share a slice between detection, discovery, and concurrent libraries.
+    // Concurrent callers share the same slice.
     const at = now();
     // A positive detection leads to discovery, which refreshes the scan.
     // A negative detection skips discovery, so it must expire on its own.
@@ -150,15 +150,53 @@ export function createClaudeLocationScanner(options: ScanOptions) {
 }
 
 export const activeClaudeHome = () => resolve(sourceEnv().CLAUDE_CONFIG_DIR || join(sourceHome(), '.claude'));
-const scanComputer = createClaudeLocationScanner({
-  roots: computerRoots, preferredHome: activeClaudeHome, excluded: excludedScanPaths(),
-});
+const scans = new WeakMap<SessionGraphStore, ReturnType<typeof createClaudeLocationScanner>>();
+
+/** Only the explicit search action advances the walk. Each library owns its own queue. */
+export async function searchClaudeHomes(store: SessionGraphStore, roots = computerRoots) {
+  const env = pinnedSourceEnvironment(store, 'claude-code');
+  if (store.setting<Record<string, string>>('sourcePaths')?.['claude-code'] || (env ?? process.env).CLAUDE_CONFIG_DIR) {
+    return { count: 0, pending: false, warnings: ['A custom path or CLAUDE_CONFIG_DIR limits Claude imports to one home. Clear the override to search this computer.'] };
+  }
+  let scan = scans.get(store);
+  if (!scan) {
+    const preferred = join(env?.HOME || sourceHome(), '.claude');
+    scan = createClaudeLocationScanner({ roots, preferredHome: () => preferred, excluded: excludedScanPaths() });
+    scans.set(store, scan);
+  }
+  const { homes, pending, warnings } = await scan();
+  if (!pending) scans.delete(store);
+  const saved = new Set(store.setting<string[]>('claudeHomes') ?? []);
+  const before = saved.size;
+  for (const home of homes) saved.add(home);
+  if (saved.size !== before) store.setting('claudeHomes', [...saved]);
+  return { count: homes.length, pending, warnings };
+}
+
+/** Recover pre-upgrade homes from native project and legacy export locators. */
+function knownHomes(store?: SessionGraphStore) {
+  const homes = new Set([activeClaudeHome(), ...(store?.setting<string[]>('claudeHomes') ?? [])]);
+  if (!store) return homes;
+  for (const row of store.db.prepare(`SELECT json_extract(locator,'$.path') AS path FROM sessions
+    WHERE source='claude-code' AND json_valid(locator)`).all()) {
+    if (typeof row.path !== 'string' || !isAbsolute(row.path)) continue;
+    let folder = dirname(row.path);
+    if (basename(folder) === 'subagents') folder = dirname(dirname(folder));
+    if (basename(dirname(folder)) === 'projects') homes.add(dirname(dirname(folder)));
+    else if (basename(folder) === 'transcripts') homes.add(dirname(folder));
+  }
+  return homes;
+}
 
 export async function claudeLocations(reuse = false): Promise<ClaudeLocations> {
   // Explicit configuration narrows the scan and remains library-isolated.
   const configured = sourcePath('claude-code') || sourceEnv().CLAUDE_CONFIG_DIR;
   if (configured) return { homes: [resolve(configured)], warnings: [], pending: false };
-  // Availability checks (including doctor) only need one usable home.
-  if (reuse && await hasHistory(activeClaudeHome())) return { homes: [activeClaudeHome()], warnings: [], pending: false };
-  return scanComputer(reuse);
+  const homes: string[] = [], skipped = new Set<string>();
+  for (const home of knownHomes(sourceLibrary())) {
+    if (!await hasHistory(home, skipped)) continue;
+    homes.push(home);
+    if (reuse) break;
+  }
+  return { homes, warnings: skipped.size ? ['Claude Code: Some remembered locations could not be accessed.'] : [], pending: false };
 }

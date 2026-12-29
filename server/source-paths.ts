@@ -39,15 +39,19 @@ export function pinSourceRoots(store: SessionGraphStore, ids: string[], reset: s
   store.setting('sourceRoots', roots);
 }
 
-interface Context { paths: Record<string, string>; env?: NodeJS.ProcessEnv }
+interface Context { paths: Record<string, string>; env?: NodeJS.ProcessEnv; store?: SessionGraphStore }
 const paths = new AsyncLocalStorage<Context>();
 export const sourceEnv = () => paths.getStore()?.env ?? process.env;
 export const sourceHome = () => paths.getStore()?.env?.HOME ?? homedir();
 /** Per-library overrides, isolated across concurrent discovery and imports. */
 export const sourcePath = (id: string) => paths.getStore()?.paths[id];
+export const sourceLibrary = () => paths.getStore()?.store;
+export function pinnedSourceEnvironment(store: SessionGraphStore, id: string) {
+  return store.setting<Roots>('sourceRoots')?.[id];
+}
 export function withSourcePaths(adapter: SessionAdapter, source: SessionGraphStore | (() => Record<string, string>)): SessionAdapter {
   const configured = (): Context => typeof source === 'function' ? { paths: source() }
-    : { paths: source.setting('sourcePaths') ?? {}, env: source.setting<Roots>('sourceRoots')?.[adapter.id] };
+    : { store: source, paths: source.setting('sourcePaths') ?? {}, env: pinnedSourceEnvironment(source, adapter.id) };
   return { ...adapter,
     changeMarker: adapter.changeMarker && (() => paths.run(configured(), () => adapter.changeMarker!())),
     detect: () => paths.run(configured(), () => adapter.detect()),
@@ -68,7 +72,7 @@ export function withSourcePaths(adapter: SessionAdapter, source: SessionGraphSto
 export function sourcePathHint(id: string) {
   const hints: Record<string, string> = {
     opencode: 'OpenCode data directory or SQLite file (normally ~/.local/share/opencode/opencode.db). Supports V1 and V2 offline.',
-    'claude-code': 'Claude home containing projects/ and transcripts/. Automatic discovery searches accessible locations across the computer; a custom path restricts it to this home.',
+    'claude-code': 'Automatic checks the default and remembered Claude homes. A custom path or CLAUDE_CONFIG_DIR restricts imports to one home containing projects/ or transcripts/.',
     codex: 'Codex home containing sessions/ and archived_sessions/ (normally ~/.codex).',
     't3-code': 'T3 home containing its local server history (normally ~/.t3).',
     cursor: 'Cursor CLI home (normally ~/.cursor); IDE data still uses SESSIONGRAPH_CURSOR_USER_DATA_DIR.',
