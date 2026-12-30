@@ -31,15 +31,16 @@ export async function closeLibrary() {
   if (!current) return;
   runtime.sessionGraphRuntime = undefined;
   current.background?.close();
+  current.importer.detach();
   current.semantic?.close();
   try {
-    await Promise.allSettled([current.importer.settled(), current.background?.idle(), current.semantic?.idle(),
+    await Promise.allSettled([current.importer.refreshed(), current.importer.settled(), current.background?.idle(), current.semantic?.idle(),
       current.history?.close(), current.search.close(), current.writer.close()]);
   } finally { current.store.close(); }
 }
 export function library() {
   // A worker keeps its adapter code for the entire import, including across HMR.
-  if (runtime.sessionGraphRuntime && runtime.sessionGraphRuntime.generation !== generation && !runtime.sessionGraphRuntime.importer.status.running)
+  if (runtime.sessionGraphRuntime && runtime.sessionGraphRuntime.generation !== generation && !runtime.sessionGraphRuntime.importer.visibleStatus.running)
     void closeLibrary();
   if (!runtime.sessionGraphRuntime) {
     const store = new SessionGraphStore(), writer = new LibraryWorker(store.path, 'import');
@@ -165,13 +166,15 @@ export async function sessionGraphMiddleware(req: IncomingMessage, res: ServerRe
       return json(200, new LibraryService(store, importer).purgeSources(value.sources || [], { all: value.all, dryRun: value.dryRun, confirmed: value.confirmed, preview: value.preview }));
     }
     if (url.pathname === '/api/sessiongraph/import') {
-      if (req.method === 'GET') return json(200, importer.status);
+      if (req.method === 'GET') return json(200, importer.visibleStatus);
       if (req.method === 'POST') {
         const value = await body(req);
         if (!value || typeof value !== 'object' || Array.isArray(value)) return json(400, { error: 'Invalid import request.' });
         if (value.sources !== undefined && (!Array.isArray(value.sources) || value.sources.some((s: unknown) => typeof s !== 'string'))) return json(400, { error: 'Choose valid sources.' });
         if (value.automatic !== undefined && (typeof value.automatic !== 'boolean' || value.sources !== undefined)) return json(400, { error: 'Automatic imports use saved sources.' });
-        if (importer.status.running) return json(409, { code: 'IMPORT_RUNNING', error: 'An import is already running.' });
+        if (!value.automatic && value.sources === undefined && store.selected().length)
+          return json(202, importer.refresh(store.selected()));
+        if (importer.visibleStatus.running) return json(409, { code: 'IMPORT_RUNNING', error: 'An import is already running.' });
         return json(202, importer.start(value.sources, value.automatic));
       }
     }
@@ -217,10 +220,10 @@ export async function sessionGraphMiddleware(req: IncomingMessage, res: ServerRe
       const selected = new Set(store.selected());
       const sources = adapters.map((a) => ({ id: a.id, name: a.name, description: a.description, capabilities: a.capabilities, selected: selected.has(a.id), available: false, ...store.sourceInfo(a.id) }));
       if (url.searchParams.get('checkouts') === 'defer') {
-        res.end(startupView(store, semantic, sources, importer.status.running, url.searchParams.has('initial'), url.searchParams.get('since')));
+        res.end(startupView(store, semantic, sources, importer.visibleStatus.running, url.searchParams.has('initial'), url.searchParams.get('since')));
         return;
       }
-      const data = store.library(sources, importer.status.running);
+      const data = store.library(sources, importer.visibleStatus.running);
       // First-run boot only needs the app-owned library. Do not probe saved
       // working directories before onboarding, even for CLI-populated stores.
       if (!data.onboarding) data.sessions = await annotateGitCheckouts(data.sessions);

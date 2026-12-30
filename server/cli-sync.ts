@@ -5,13 +5,14 @@ import { cloudClient, cloudSync } from './cloud-sync';
 import { applyProjects, changeConnections, connections, credentialError, legacy, localOnly, progressKey, readToken, workspace, type Connection } from './cloud-workspaces';
 import { invalid, LibraryError, localPath } from './library-query';
 import type { LibraryService } from './library-service';
+import type { SourceProgress } from './importer';
 import type { SessionGraphStore } from './store';
 import { activeLease, foreground } from './sync-lease';
 import { pinSourceRoots } from './source-paths';
 import { choose, chooseSources, setupPlan, type Ask, type SyncOptions } from './sync-setup';
 import type { ManageWorker } from './sync-worker';
 
-interface SyncIO { ask?: Ask; progress?: (message: string) => void; signal?: AbortSignal; manage?: ManageWorker }
+interface SyncIO { ask?: Ask; progress?: (message: string) => void; sourceProgress?: SourceProgress; signal?: AbortSignal; manage?: ManageWorker }
 type Result = Partial<Awaited<ReturnType<typeof cloudSync>>> & { slug: string; mode: string; error?: string };
 const mode = (w: Connection) => w.auto ? 'automatic' : w.manual ? 'manual' : 'unconfigured';
 export const automatic = (store: SessionGraphStore) => !!legacy(store) || connections(store).some(w => w.auto);
@@ -51,6 +52,17 @@ export async function reconcileWorker(store: SessionGraphStore, manage?: ManageW
 }
 
 async function refresh(library: LibraryService, ids: string[] | undefined, io: SyncIO) {
+  const work = () => refreshSources(library, ids, io);
+  // Observing an existing writer must not claim or renew its foreground lease.
+  if (library.store.liveImport()) return work();
+  try { return await foreground(library.store, work); }
+  catch (error) {
+    if (error instanceof LibraryError && error.code === 'SYNC_BUSY' && library.store.liveImport()) return work();
+    throw error;
+  }
+}
+
+async function refreshSources(library: LibraryService, ids: string[] | undefined, io: SyncIO) {
   const { store } = library;
   if (!store.selected().length && io.ask) {
     const detected = (await library.discoverSources()).sources.filter(s => s.available).map(s => s.id);
@@ -59,7 +71,7 @@ async function refresh(library: LibraryService, ids: string[] | undefined, io: S
   io.progress?.('Syncing local sources…');
   const deadline = Date.now() + 90_000;
   for (;;) {
-    try { return await library.importSessions(ids); }
+    try { return await library.importSessions(ids, { report: io.sourceProgress, message: io.progress, signal: io.signal }); }
     catch (error) {
       if (!(error instanceof LibraryError && error.code === 'IMPORT_BUSY') || !activeLease(store, 'backgroundOwner') || Date.now() > deadline) throw error;
       await delay(250, undefined, { signal: io.signal });
@@ -146,7 +158,7 @@ export async function runSync(library: LibraryService, options: SyncOptions, io:
       const managed = automatic(store);
       localOnly(store, generation);
       const serviceError = managed ? await reconcileWorker(store, io.manage) : undefined;
-      const local = await foreground(store, () => refresh(library, undefined, io));
+      const local = await refresh(library, undefined, io);
       return { ...local, workspaces, serviceError };
     }
   }
@@ -159,8 +171,7 @@ export async function runSync(library: LibraryService, options: SyncOptions, io:
     configured.filter(w => !requested || (w.auto ?? w.manual)!.sources.some(id => requested.includes(id)));
   if (options.semantic && !store.setting<{ enabled: boolean }>('semantic')?.enabled)
     invalid('Enable local semantic search first.');
-  const local = dryRun || options.none ? undefined :
-    await foreground(store, () => refresh(library, requested, io));
+  const local = dryRun || options.none ? undefined : await refresh(library, requested, io);
   if (!targets.length) {
     const sources = store.selected().filter(id => !requested || requested.includes(id));
     const preview = dryRun ? await cloudSync(store, { dryRun: true, tools: false, sources }) : undefined;

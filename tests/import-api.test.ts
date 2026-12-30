@@ -6,6 +6,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { SessionGraphStore } from '../server/store';
+import { Importer } from '../server/importer';
 import { blankMessage, blankSession } from '../server/adapters/common';
 import { eventFor } from '../server/events';
 
@@ -98,6 +99,35 @@ test('auto-import settings API validates writes and automatic requests cannot ch
       assert.equal('view' in saved.preferences!, false); assert.equal(saved.preferences?.muted, true); assert.equal(saved.preferences?.panelOpacity, 75);
       assert.deepEqual(saved.viewState, { days: 30, includeChildren: false, includeArchived: false, sourceID: 'codex', projectID: 'project', directory: '/work/project', fromDate: '2026-10-01', toDate: '2026-10-20' });
     } finally { reopened.close(); }
+    const otherWriter = new SessionGraphStore(store.path);
+    let finish!: () => void;
+    const paused = new Promise<void>(resolve => { finish = resolve; });
+    const worker = new Importer(otherWriter, [{
+      id: 'codex', name: 'Codex', description: 'Fixture',
+      capabilities: { history: true, files: false, forks: false, children: false },
+      async detect() { return true; },
+      async discover() { await paused; return { projects: [], sessions: [], warnings: ['Fixture warning'] }; },
+      async read() { return { messages: [] }; },
+    }]);
+    try {
+      worker.start(['codex']);
+      const refresh = await post('import', {});
+      assert.equal(refresh.status, 202);
+      assert.equal((await refresh.json()).following, true);
+      const current = await (await fetch(`${base}/import`)).json();
+      assert.equal(current.source, 'codex');
+      assert.equal(current.running, true);
+      assert.equal((await post('import', { sources: ['t3-code'] })).status, 409);
+      assert.deepEqual(store.selected(), ['codex']);
+    } finally {
+      finish();
+      await worker.settled();
+      await importer.refreshed();
+      otherWriter.close();
+    }
+    const completed = await (await fetch(`${base}/import`)).json();
+    assert.equal(completed.running, false);
+    assert.deepEqual(completed.warnings, ['Fixture warning']);
   } finally {
     server.closeAllConnections(); await new Promise<void>((resolve) => server.close(() => resolve()));
     background.close(); await background.idle(); store.close();

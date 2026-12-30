@@ -1,6 +1,7 @@
 import { databasePath } from './config';
 import { SessionGraphStore } from './store';
 import { LibraryService } from './library-service';
+import type { SourceProgress } from './importer';
 import { EventReadError } from './event-store';
 import { storageFailure } from './local-errors';
 import { invalid, LibraryError, localPath, pageLimit, parseDate, type SessionFilters } from './library-query';
@@ -15,6 +16,7 @@ interface CLIOptions {
   version?: string;
   stdout?: (text: string) => void;
   stderr?: (text: string) => void;
+  stderrIsTTY?: boolean;
   openLibrary?: (path: string) => LibraryService | Promise<LibraryService>;
   confirm?: (message: string) => Promise<boolean>;
   ask?: Ask;
@@ -23,6 +25,32 @@ interface CLIOptions {
   installation?: CLIInstallation;
   update?: (installation: CLIInstallation, version: string, progress: (message: string) => void) => Promise<CLIUpdateResult>;
   now?: number;
+}
+function liveProgress(write: (text: string) => void): SourceProgress {
+  let timer: NodeJS.Timeout | undefined;
+  return (name, progress, state) => {
+    clearInterval(timer);
+    if (state === 'detached') { write('\r\x1b[2K'); return; }
+    const label = cell(name);
+    const start = performance.now();
+    const format = (n: number) => n.toLocaleString('en');
+    if (state === 'running') {
+      // The importer updates the same progress object until this source finishes.
+      const frames = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏';
+      let frame = 0;
+      const draw = () => {
+        const { processed, total } = progress;
+        const count = total === undefined ? 'Discovering…' : total === 0 ? '0 sessions'
+          : `${format(processed)}/${format(total)} sessions (${Math.floor(processed * 100 / total)}%)`;
+        write(`\r\x1b[2K${frames[frame++ % frames.length]} ${label}  ${count}  ${Math.floor((performance.now() - start) / 1000)}s`);
+      };
+      draw();
+      timer = setInterval(draw, 250);
+    } else {
+      const count = `${format(progress.processed)} ${progress.processed === 1 ? 'session' : 'sessions'}`;
+      write(`\r\x1b[2K${state === 'done' ? '✓' : '✗'} ${label}  ${count}${state === 'failed' ? ' processed · errors' : ''}\n`);
+    }
+  };
 }
 const table = (headers: string[], rows: unknown[][]) => [headers.join('\t'), ...rows.map(row => row.map(cell).join('\t'))].join('\n');
 function human(command: string, data: any): string {
@@ -272,11 +300,12 @@ export async function runCli(argv: string[], io: CLIOptions = {}): Promise<numbe
     const paging = { limit: text('limit') ? pageLimit(Number(text('limit'))) : undefined, cursor };
     if (command === 'doctor' && !json) stderr('Checking library…\n');
     library = io.openLibrary ? await io.openLibrary(path) : new LibraryService(new SessionGraphStore(path), (await import('./adapters')).adapters);
+    const sourceProgress = !json && (io.stderrIsTTY ?? (!io.stderr && process.stderr.isTTY)) ? liveProgress(stderr) : undefined;
     let data: unknown;
     switch (command) {
       case 'status': data = syncStatus(library.store, slug); break;
       case 'sync': {
-        const result = await runSync(library, options, { ask, manage, signal: io.signal, progress: json ? undefined : message => stderr(cell(message) + '\n') });
+        const result = await runSync(library, options, { ask, manage, signal: io.signal, sourceProgress, progress: json ? undefined : message => stderr(cell(message) + '\n') });
         emit(result);
         return ('failed' in result && result.failed || 'serviceError' in result && result.serviceError || result.workspaces.some(w => 'error' in w && w.error)) ? 1 : 0;
       }
@@ -325,7 +354,7 @@ export async function runCli(argv: string[], io: CLIOptions = {}): Promise<numbe
       }
       case 'sources sync':
         if (!json) stderr('Syncing local sources…\n');
-        data = await library.importSessions(args); break;
+        data = await library.importSessions(args, { report: sourceProgress, signal: io.signal, message: json ? undefined : text => stderr(text + '\n') }); break;
       case 'sessions': data = library.listSessions(filters, paging); break;
       case 'search': data = await library.searchSessions(args[0], filters, { ...paging, mode: text('mode') as 'hybrid' | 'keyword' | undefined }); break;
       case 'index': {

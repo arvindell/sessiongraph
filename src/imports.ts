@@ -4,6 +4,14 @@ import { sourceName, sortSources } from '@sessiongraph/core/sources';
 import { LocalApiError, requestLocal } from './local-api';
 import { createSourceLocations } from './source-locations';
 
+export function importProgressLabel(status: ImportStatus) {
+  const { source, progress } = status;
+  const label = status.following ? 'Following sync' : 'Importing';
+  if (!source) return `${label}…`;
+  const count = progress?.total === undefined ? 'Scanning…' : `${progress.processed.toLocaleString()} / ${progress.total.toLocaleString()}`;
+  return `${label} · ${sourceName(source)} · ${count}`;
+}
+
 const escape = (s: string) => s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
 export function createImports(onChange: (background: boolean) => Promise<void>, onVisibility: () => void, notice: (message: string) => void) {
   const dialog = document.createElement('dialog'); dialog.className = 'imports-dialog';
@@ -42,7 +50,7 @@ export function createImports(onChange: (background: boolean) => Promise<void>, 
     running = status.running;
     renderAction();
     $('.imports-progress').textContent = running
-      ? `${status.source ? sourceName(status.source) : 'Importing'} · ${status.imported.toLocaleString()} imported · ${status.unchanged.toLocaleString()} unchanged${status.discovered ? ` / ${status.discovered.toLocaleString()} found` : ' · discovering…'}`
+      ? importProgressLabel(status)
       : `${status.imported.toLocaleString()} imported · ${status.unchanged.toLocaleString()} already up to date${status.failed ? ` · ${status.failed} unavailable` : ''}`;
     const diagnostics = [...status.errors, ...(status.warnings || [])];
     $('.imports-notes').hidden = !diagnostics.length;

@@ -9,12 +9,48 @@ import { discover, saveMetadata } from './discovery-cache';
 import { IMPORT_METADATA_VERSION } from './usage';
 import { COMMIT_EXTRACTOR_VERSION } from './commit-extraction';
 import type { LibraryWorker } from './library-worker';
+import { followImport, type FollowOptions } from './import-progress';
 
 type SourceTiming = NonNullable<ImportStatus['timings']>['sources'][string];
+export type SourceProgress = (name: string, progress: Readonly<NonNullable<ImportStatus['progress']>>, state: 'running' | 'done' | 'failed' | 'detached') => void;
 
 export class Importer {
   status: ImportStatus = { running: false, discovered: 0, imported: 0, unchanged: 0, failed: 0, errors: [], warnings: [] };
   private job?: Promise<void>;
+  private observer?: { status: ImportStatus; done: Promise<void>; controller: AbortController };
+  get visibleStatus() { return this.observer?.status.following ? this.observer.status : this.status; }
+  detach() { this.observer?.controller.abort(); }
+  /** Only refreshes may join. Explicit source changes still require exclusive ownership. */
+  refresh(ids: string[], options: FollowOptions = {}) {
+    if (this.observer) return this.observer.status;
+    let owner = this.store.liveImport();
+    if (!owner) {
+      try { return this.sync(ids, options.report); }
+      catch (error) {
+        if (!(error instanceof LibraryError && error.code === 'IMPORT_BUSY')) throw error;
+        owner = this.store.liveImport();
+        if (!owner) throw error;
+      }
+    }
+    if (!this.store.db.prepare('SELECT 1 FROM import_runs WHERE owner=?').get(owner))
+      throw new LibraryError('IMPORT_BUSY', 'Another import is running. Try again when it finishes.');
+    const status: ImportStatus = { running: true, following: true, discovered: 0, imported: 0, unchanged: 0, failed: 0, errors: [] };
+    const controller = new AbortController();
+    const signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
+    const done = followImport(this, owner, ids, status, { ...options, signal }).catch(error => {
+      status.failed++;
+      status.errors.push(signal.aborted ? 'Stopped following the import.' : storageFailure(error)?.message ?? 'Could not follow the import.');
+    }).finally(() => {
+      status.running = false;
+      delete status.following; delete status.source; delete status.progress;
+      this.observer = undefined;
+      if (!this.job) this.status = status;
+      this.afterImport?.();
+    });
+    this.observer = { status, done, controller };
+    return status;
+  }
+  async refreshed() { await (this.observer?.done ?? this.job); }
   readonly adapters: SessionAdapter[];
   constructor(readonly store: SessionGraphStore, adapters: SessionAdapter[], private worker?: LibraryWorker,
     private afterImport?: () => void) {
@@ -27,13 +63,13 @@ export class Importer {
     return this.begin(ids, automatic, true);
   }
   /** A one-off subset refresh never replaces the saved source selection. */
-  sync(ids?: string[]) { return this.begin(ids, false, false); }
+  sync(ids?: string[], report?: SourceProgress) { return this.begin(ids, false, false, report); }
   automatic(ids: string[]) { return this.begin(ids, true, false); }
-  private begin(ids: string[] | undefined, automatic: boolean, save: boolean) {
+  private begin(ids: string[] | undefined, automatic: boolean, save: boolean, report?: SourceProgress) {
     if (this.job) return this.status;
     if (automatic && (!this.store.autoImportEnabled() || !this.store.selected().length)) return this.status;
     if (ids?.some((id) => !this.adapters.some((a) => a.id === id))) throw new LibraryError('INVALID_ARGUMENT', 'Unknown session source.', 2);
-    if (!this.store.acquireImport()) throw new LibraryError('IMPORT_BUSY', 'Another import is running. Try again when it finishes.');
+    if (!this.store.acquireImport(true)) throw new LibraryError('IMPORT_BUSY', 'Another import is running. Try again when it finishes.');
     // A different process may have changed the selection during the file check.
     if (automatic) {
       ids = this.store.selected().filter(id => !ids || ids.includes(id));
@@ -61,7 +97,7 @@ export class Importer {
     const selected = ids || this.store.selected();
     const job = this.worker && selected.length
       ? this.worker.call({ type: 'import', ids: selected, owner: this.store.importOwner() }, status => Object.assign(this.status, status)).then(() => {})
-      : this.run(selected);
+      : this.run(selected, undefined, report);
     this.job = job.catch(error => {
       this.status.failed++;
       this.report('errors', error instanceof LibraryError ? error.message : storageFailure(error)?.message ?? 'Import failed. Try again.');
@@ -101,7 +137,7 @@ export class Importer {
   }
   /** The parent owns the lease and heartbeat. A single writer consumes one
    * discovery at a time, with at most one additional source in flight. */
-  async run(ids: string[], reader?: LibraryWorker) {
+  async run(ids: string[], reader?: LibraryWorker, report?: SourceProgress) {
     const selected = this.adapters.filter((a) => ids.includes(a.id));
     let pending: ReturnType<Importer['discovery']> | undefined;
     for (const [index, adapter] of selected.entries()) {
@@ -110,7 +146,15 @@ export class Importer {
       this.status.source = adapter.id;
       const progress: NonNullable<ImportStatus['progress']> = { sourceNumber: index + 1, sourceCount: selected.length, processed: 0 };
       this.status.progress = progress;
+      const failedBefore = this.status.failed;
+      const before = { ...this.status, errors: this.status.errors.length, warnings: this.status.warnings?.length ?? 0 };
+      const owner = this.store.importOwner();
+      const publish = () => this.store.db.prepare('UPDATE import_runs SET progress=? WHERE owner=?')
+        .run(JSON.stringify({ source: adapter.id, progress }), owner);
+      let lastUpdate = performance.now();
+      report?.(adapter.name, progress, 'running');
       try {
+        publish();
         const next = selected[index + 1];
         const current = pending ?? this.discovery(adapter, reader);
         pending = reader && next && Boolean(next.changeMarker) !== Boolean(adapter.changeMarker)
@@ -121,6 +165,7 @@ export class Importer {
         if ('error' in prepared) throw prepared.error;
         if (prepared.skipped) {
           const { count, warnings } = prepared.skipped;
+          progress.processed = progress.total = count;
           this.status.discovered += count; this.status.unchanged += count;
           for (const warning of warnings) this.report('warnings', warning);
           this.store.recordSource(adapter.id);
@@ -128,10 +173,10 @@ export class Importer {
         }
         const { result: discovery, updates } = prepared.found;
         if (updates.length) this.store.importWrite(() => saveMetadata(this.store.db, adapter.id, updates));
-        const failedBefore = this.status.failed;
         const discoveryErrors = [...new Set(discovery.errors)];
         const seen = new Map(discovery.sessions.map((candidate) => [candidate.session.id, candidate]));
         progress.total = seen.size;
+        publish();
         this.status.discovered += seen.size;
         for (const warning of discovery.warnings) this.report('warnings', warning);
         for (const error of discoveryErrors) this.report('errors', error);
@@ -150,6 +195,10 @@ export class Importer {
             if (unchanged) this.status.unchanged++;
             else await this.importHistory(adapter, candidate, hadConversation, timing, Boolean(reader));
             progress.processed++;
+            if (performance.now() - lastUpdate >= 500) {
+              publish();
+              lastUpdate = performance.now();
+            }
           }
           await yieldToIO();
         }
@@ -169,6 +218,14 @@ export class Importer {
         const detail = storageFailure(error)?.message ?? (error instanceof Error ? error.message : 'Import failed.');
         const message = `${adapter.name}: ${detail}`;
         this.report('errors', message); this.status.failed++; this.store.recordSource(adapter.id, message, changed);
+      } finally {
+        report?.(adapter.name, progress, this.status.failed > failedBefore || progress.processed !== progress.total ? 'failed' : 'done');
+        const result = { discovered: this.status.discovered - before.discovered, imported: this.status.imported - before.imported,
+          unchanged: this.status.unchanged - before.unchanged, failed: this.status.failed - failedBefore,
+          errors: this.status.errors.slice(before.errors), warnings: this.status.warnings?.slice(before.warnings), progress, timing };
+        this.store.db.prepare(`UPDATE import_runs SET progress=NULL, results=json_set(results,?,json(?))
+          WHERE owner=? AND owner=(SELECT owner FROM import_lock WHERE id=1)`)
+          .run(`$."${adapter.id}"`, JSON.stringify(result), owner);
       }
     }
   }

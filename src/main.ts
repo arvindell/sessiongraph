@@ -7,7 +7,7 @@ import { directoryLabel, makeGraph, sessionEnd } from '@sessiongraph/core/layout
 import { createSessionSearch } from './search/ui';
 import { VirtualList } from '@sessiongraph/core/virtual-list';
 import { createSessionLauncher } from './launcher';
-import { createImports } from './imports';
+import { createImports, importProgressLabel } from './imports';
 import { AutoImportScheduler, AUTO_IMPORT_INTERVAL } from './auto-import';
 import { backgroundStatus } from './background';
 import { LibrarySettingsSaver, type LibrarySettingsPatch } from './library-settings';
@@ -121,6 +121,7 @@ $('#app').innerHTML = `
   <aside class="sidebar floating-panel glass" id="explorer" aria-label="Sessions">
       <div class="panel-heading"><h2 class="panel-title">Sessions <span class="small-badge" id="list-count">—</span></h2><button class="icon-button" id="refresh" aria-label="Refresh sessions" title="Refresh sessions">${icon('refresh-cw')}</button><button class="icon-button" id="close-explorer" aria-label="Close sessions">${icon('x')}</button></div>
       <button class="search-box search-trigger" id="search" aria-label="Search all sessions">${icon('search')}<span>Search everything…</span><kbd>/</kbd></button>
+      <div class="library-index-progress" id="refresh-progress" hidden><span role="status"></span><progress aria-label="Sessions processed"></progress></div>
       <button class="library-index-progress" id="library-index-progress" hidden><span role="status"></span><progress aria-label="Saved history indexed"></progress></button>
       <div class="filters">
         <div class="filter-row"><div class="select-wrap"><select id="source" data-source-icons="/sources" aria-label="Session source"><option value="">All sources</option></select>${icon('chevron-down')}</div><button class="icon-button" id="manage-sources" aria-label="Manage sources" title="Import sources">${icon('sliders-horizontal')}</button></div>
@@ -282,7 +283,14 @@ document.addEventListener('sessiongraph-import-status', (event) => {
   if (data) data.importing = status.running;
   if (!filtered.length) renderGraphMessage();
   $('#refresh').classList.toggle('spinning', status.running);
-  $('.connection').title = status.running ? `Importing ${sourceName(status.source)} · ${status.imported} sessions saved` : status.failed ? status.errors[0] || 'Import failed.' : 'Local library · SQLite';
+  const indicator = $('#refresh-progress'), bar = indicator.querySelector('progress')!;
+  indicator.hidden = !status.running;
+  if (status.running) {
+    indicator.querySelector('span')!.textContent = importProgressLabel(status);
+    if (status.progress?.total) { bar.max = status.progress.total; bar.value = status.progress.processed; }
+    else bar.removeAttribute('value');
+  }
+  $('.connection').title = status.running ? importProgressLabel(status) : status.failed ? status.errors[0] || 'Import failed.' : 'Local library · SQLite';
 }, { signal: autoImportEvents.signal });
 const sessionSearch = createSessionSearch(selectSession, modalVisibility, (session) => void launcher.open(session), renderLibraryIndexProgress);
 $('#library-index-progress').addEventListener('click', () => sessionSearch.open());

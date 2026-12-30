@@ -134,6 +134,7 @@ export interface SourceStatus {
 
 export interface ImportStatus {
   running: boolean;
+  following?: boolean;
   source?: string;
   /** Progress for the current source; the session total is unknown during discovery. */
   progress?: { sourceNumber: number; sourceCount: number; processed: number; total?: number };

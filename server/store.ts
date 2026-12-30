@@ -108,6 +108,7 @@ export class SessionGraphStore {
         id TEXT NOT NULL, ordinal INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(session_id, id));
       CREATE INDEX IF NOT EXISTS messages_order ON messages(session_id, ordinal);
       CREATE TABLE IF NOT EXISTS import_lock (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, pid INTEGER NOT NULL, heartbeat INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS import_runs (owner TEXT PRIMARY KEY, progress TEXT, results TEXT NOT NULL DEFAULT '{}');
       ${SEMANTIC_SCHEMA}
       ${DERIVED_TABLES}
     `);
@@ -303,17 +304,25 @@ export class SessionGraphStore {
     }
     return deleted;
   }
-  acquireImport() {
+  liveImport() {
+    const lock = this.db.prepare('SELECT * FROM import_lock WHERE id=1').get();
+    if (!lock || Date.now() - Number(lock.heartbeat) >= 300_000) return;
+    try { process.kill(Number(lock.pid), 0); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EPERM') return; }
+    return String(lock.owner);
+  }
+  acquireImport(publish = false) {
     if (this.owner) return false;
     const owner = randomUUID();
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      const lock = this.db.prepare('SELECT * FROM import_lock WHERE id=1').get();
-      if (lock) {
-        let live = true; try { process.kill(Number(lock.pid), 0); } catch (error) { live = (error as NodeJS.ErrnoException).code === 'EPERM'; }
-        if (live && Date.now() - Number(lock.heartbeat) < 300_000) { this.db.exec('ROLLBACK'); return false; }
-      }
+      if (this.liveImport()) { this.db.exec('ROLLBACK'); return false; }
       this.db.prepare('INSERT OR REPLACE INTO import_lock VALUES (1,?,?,?)').run(owner, process.pid, Date.now());
+      if (publish) {
+        // Keep recent results available if the scheduler starts another pass before observers wake.
+        this.db.exec('DELETE FROM import_runs WHERE rowid NOT IN (SELECT rowid FROM import_runs ORDER BY rowid DESC LIMIT 16)');
+        this.db.prepare('INSERT INTO import_runs(owner) VALUES (?)').run(owner);
+      }
       this.db.exec('COMMIT');
       this.owner = owner;
       return true;

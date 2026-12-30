@@ -57,9 +57,9 @@ test('CLI help, catalog and docs are discoverable without opening a library or d
 
 async function capture(args: string[]) { let output = ''; await runCli(args, { stdout: s => output += s }); return output; }
 
-async function fixtureCli(path: string, args: string[], sources = [adapter('codex')]) {
+async function fixtureCli(path: string, args: string[], sources = [adapter('codex')], stderrIsTTY = false) {
   let out = '', err = '';
-  const code = await runCli(args, { stdout: s => out += s, stderr: s => err += s,
+  const code = await runCli(args, { stderrIsTTY, stdout: s => out += s, stderr: s => err += s,
     openLibrary: () => new LibraryService(new SessionGraphStore(path), sources) });
   return { code, out, err };
 }
@@ -174,6 +174,116 @@ test('clean Codex and Cursor sync is quiet and empty Hermes sessions preserve sa
   assert.doesNotMatch(doctor.out, /Run sessiongraph sync/);
   const saved = await fixtureCli(path, ['messages', 'hermes:hermes-fixture'], adapters);
   assert.match(saved.out, /Hermes prompt/);
+});
+
+test('terminal sync reports discovery, live counts and source outcomes on stderr only', async t => {
+  const path = join(await directory(t), 'library.sqlite');
+  const source = adapter('codex'), broken = adapter('cursor'), sources = [source, broken];
+  source.discover = async () => ({ sessions: ['a', 'b'].map(id => ({
+    session: blankSession('codex', id, resolve('app')), revision: '1', locator: {},
+  })), projects: [], warnings: [] });
+  let reads = 0;
+  source.read = async () => {
+    if (++reads === 2) await new Promise(resolve => setTimeout(resolve, 350));
+    return { messages: [blankMessage('m', at, 'user')] };
+  };
+  broken.discover = async () => { throw new Error('Unavailable'); };
+  await fixtureCli(path, ['sources', 'setup', 'codex', 'cursor'], sources);
+  const result = await fixtureCli(path, ['sync', '--local'], sources, true);
+  assert.equal(result.code, 1);
+  assert.match(result.err, /codex  Discovering…/);
+  assert.match(result.err, /codex  1\/2 sessions \(50%\)/);
+  assert.match(result.err, /✓ codex  2 sessions\n/);
+  assert.match(result.err, /✗ cursor/);
+  assert.doesNotMatch(result.out, /\x1b/);
+  const json = await fixtureCli(path, ['sync', '--json'], sources, true);
+  assert.equal(json.err, '');
+  assert.equal(JSON.parse(json.out).data.failed, 1);
+});
+
+function gate() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+test('a second CLI follows the active foreground sync and only imports missing sources', async t => {
+  const path = join(await directory(t), 'library.sqlite');
+  const first = adapter('codex'), second = adapter('cursor');
+  const reading = gate(), release = gate(), attached = gate();
+  let scans = 0, otherScans = 0;
+  first.discover = async () => {
+    scans++;
+    return { sessions: [{ session: blankSession('codex', 'shared'), revision: '1', locator: {} }], projects: [], warnings: ['Partial coverage'] };
+  };
+  first.read = async () => {
+    reading.resolve(); await release.promise;
+    return { messages: [blankMessage('m', at, 'user')] };
+  };
+  second.discover = async () => { otherScans++; return { sessions: [], projects: [], warnings: [] }; };
+  const sources = [first, second];
+  await fixtureCli(path, ['sources', 'setup', 'codex', 'cursor'], sources);
+  const writer = fixtureCli(path, ['sync', '--local', '--source', 'codex'], sources);
+  await reading.promise;
+  let out = '', err = '';
+  const observer = runCli(['sync', '--local'], {
+    openLibrary: () => new LibraryService(new SessionGraphStore(path), sources),
+    stdout: text => out += text, stderrIsTTY: true,
+    stderr: text => { err += text; if (err.includes('0/1 sessions')) attached.resolve(); },
+  });
+  try {
+    await Promise.race([attached.promise, observer]);
+    assert.match(err, /Following existing sync…/);
+    assert.match(err, /codex  0\/1 sessions/);
+  } finally { release.resolve(); }
+  assert.equal((await writer).code, 0);
+  assert.equal(await observer, 0);
+  assert.equal(scans, 1);
+  assert.equal(otherScans, 1);
+  assert.match(out, /Imported 1; unchanged 0; failed 0; discovered 1/);
+  assert.match(out, /Partial coverage/);
+  assert.match(err, /✓ codex  1 session/);
+  assert.match(err, /✓ cursor  0 sessions/);
+});
+
+test('detaching an observer leaves the import running, and followers see source failures', async t => {
+  const path = join(await directory(t), 'library.sqlite');
+  const source = adapter('codex'), release = gate();
+  let reads = 0;
+  source.discover = async () => { reads++; await release.promise; throw new Error('History unavailable'); };
+  const services = Array.from({ length: 3 }, () => new LibraryService(new SessionGraphStore(path), [source]));
+  t.after(() => services.forEach(s => s.close()));
+  const [writer, observer, detached] = services;
+  await writer.setupSources(['codex'], { autoImport: true });
+  writer.importer.automatic(['codex']);
+  const result = observer.importSessions();
+  const controller = new AbortController();
+  const stopped = detached.importSessions(undefined, { signal: controller.signal });
+  controller.abort();
+  assert.equal((await stopped).failed, 1);
+  assert.equal(writer.store.liveImport(), writer.store.importOwner());
+  release.resolve();
+  await writer.importer.settled();
+  const status = await result;
+  assert.equal(status.failed, 1);
+  assert.match(status.errors[0], /History unavailable/);
+  assert.equal(reads, 1);
+});
+
+test('an observer takes over unfinished work when the import owner goes stale', async t => {
+  const path = join(await directory(t), 'library.sqlite');
+  const owner = new SessionGraphStore(path), source = adapter('codex');
+  const observer = new LibraryService(new SessionGraphStore(path), [source]);
+  t.after(() => { owner.close(); observer.close(); });
+  await observer.setupSources(['codex']);
+  assert.ok(owner.acquireImport(true));
+  let scans = 0;
+  source.discover = async () => { scans++; return { sessions: [], projects: [], warnings: [] }; };
+  const result = observer.importSessions();
+  owner.db.exec('UPDATE import_lock SET heartbeat=0');
+  assert.equal((await result).failed, 0);
+  assert.equal(scans, 1);
+  assert.equal(owner.liveImport(), undefined);
 });
 
 test('sync deduplicates diagnostics and distinguishes coverage warnings from source failures', async t => {

@@ -5,6 +5,7 @@ import type { SaveState } from './library-settings';
 import type { ImportStatus, SourceStatus } from '@sessiongraph/core/types';
 import { sortSources } from '@sessiongraph/core/sources';
 import { createSourceLocations } from './source-locations';
+import { importProgressLabel } from './imports';
 import { createCloudSettings } from './background';
 import { describeSemantic, semanticApi } from './semantic';
 import type { SemanticStatus } from './search/types';
@@ -219,7 +220,7 @@ export function createSettings(callbacks: { publishing: () => void; change: (pat
     },
     importStatus(status: ImportStatus) {
       const wasRunning = sourcesRunning; sourcesRunning = status.running; sourceControls();
-      dialog.querySelector('.settings-import-progress')!.textContent = status.running ? `Importing · ${status.imported.toLocaleString()} saved` : `${status.imported.toLocaleString()} imported · ${status.unchanged.toLocaleString()} unchanged${status.failed ? ` · ${status.failed} unavailable` : ''}${status.errors.length ? ` · ${status.errors[0]}` : ''}`;
+      dialog.querySelector('.settings-import-progress')!.textContent = status.running ? importProgressLabel(status) : `${status.imported.toLocaleString()} imported · ${status.unchanged.toLocaleString()} unchanged${status.failed ? ` · ${status.failed} unavailable` : ''}${status.errors.length ? ` · ${status.errors[0]}` : ''}`;
       if (wasRunning && !status.running && dialog.open && active === 'sources') void loadSources();
     },
     render(values: Preferences, saved: boolean, saving: SaveState = 'saved', error?: string) {

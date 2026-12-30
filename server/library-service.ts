@@ -7,6 +7,7 @@ import { annotateGitCheckouts } from './git-checkouts';
 import { makeGraph, sessionEnd } from '@sessiongraph/core/layout';
 import { SessionGraphStore } from './store';
 import { Importer } from './importer';
+import type { FollowOptions } from './import-progress';
 import type { SessionAdapter } from './adapters/types';
 import { pinSourceRoots, sourcePathHint } from './source-paths';
 import { fingerprint, invalid, LibraryError, localPath, page, pagination, relationshipOf, type PageOptions, type SessionFilters } from './library-query';
@@ -188,12 +189,12 @@ export class LibraryService {
     if (sources.some(id => !selected.includes(id))) invalid('Set up each source before syncing it: sessiongraph sources setup <source...>.');
     return sources;
   }
-  async importSessions(ids?: string[]) {
+  async importSessions(ids?: string[], options?: FollowOptions) {
     const sources = this.importSources(ids);
     if (!sources.length) invalid('No import sources configured. Run sessiongraph sources setup <source...> first.');
-    this.importer.sync(sources);
-    await this.importer.settled();
-    return { ...this.importer.status, sources, selected: this.store.selected() };
+    const status = this.importer.refresh(sources, options);
+    await this.importer.refreshed();
+    return { ...status, sources, selected: this.store.selected() };
   }
   listSessions(filters: SessionFilters = {}, options: PageOptions = {}) {
     return this.snapshot(() => {

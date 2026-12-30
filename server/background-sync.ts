@@ -87,7 +87,7 @@ export class BackgroundSync {
     const now = this.options.now?.() ?? Date.now();
     if (!this.claim(now)) { this.cloud.stop(); this.selection = undefined; return; }
     if (activeLease(store, 'foregroundSync')) { this.cloud.stop(); return; }
-    if (importer.status.running) return;
+    if (importer.visibleStatus.running) return;
     const key = JSON.stringify([selected, store.setting('sourcePaths'), store.setting('sourceRoots')]);
     const full = this.selection !== key || now >= this.fullAt;
     if (full || now >= this.streamAt) {
@@ -106,7 +106,7 @@ export class BackgroundSync {
       const periodic = full ? selected.filter(id => !streaming.has(id)) : [];
       for (const ids of [live, periodic]) {
         if (!ids.length) continue;
-        if (this.closed || importer.status.running || !store.autoImportEnabled()) return;
+        if (this.closed || importer.visibleStatus.running || !store.autoImportEnabled()) return;
         if (!this.claim(this.options.now?.() ?? Date.now()) || activeLease(store, 'foregroundSync')) { this.cloud.stop(); return; }
         const status = importer.automatic(ids);
         if (!status.running) return;
