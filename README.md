@@ -13,17 +13,13 @@
 
 [![SessionGraph in action: orbit a branching graph, explore messages, play the timeline, and search synthetic sessions](docs/sessiongraph-demo.gif)](https://raw.githubusercontent.com/arvindell/sessiongraph/main/docs/sessiongraph-demo.mp4)
 
-Explore local history from **OpenCode, Claude Code, Codex, T3 Code, Cursor, Gemini, Pi, and more** in one app. Search conversations, browse messages, and inspect changed files.
+Search conversations and inspect changed files across **OpenCode, Claude Code, Codex, T3 Code, Cursor, and more**. SessionGraph stores your history locally.
 
 - **Session orbs** show your conversations over time.
 - **Fork connections** show where sessions branched or spawned subagents.
 - **Clusters** group sessions by project directory, even across harnesses.
 
-### Local by default
-
-**No account needed.** SessionGraph reads your local history without changing it. Turn on **Settings → Sources → Auto-import sessions** to follow active chats. To [sync with a workspace](docs/cli.md#private-workspace-sync), run `ssg login` and then `ssg sync`. Choose what to share and whether to sync automatically.
-
-### Install
+### Quick start
 
 Run the desktop app with **Node.js 24+**:
 
@@ -31,9 +27,14 @@ Run the desktop app with **Node.js 24+**:
 npx sessiongraph
 ```
 
-Prefer your browser? Run `npx sessiongraph --browser`.
+Select your sources and click **Import & continue**. To keep sessions current while the app is open, enable **Settings → Sources → Auto-import sessions**.
 
-Or download an installer — no Node.js required:
+The desktop app installs `ssg` on first launch. Restart your terminal to use it.
+
+Browser: `npx sessiongraph --browser` · CLI only: `npm install --global sessiongraph`
+
+<details>
+<summary>Desktop installers (no Node.js required)</summary>
 
 | Platform | Direct downloads |
 | --- | --- |
@@ -42,6 +43,40 @@ Or download an installer — no Node.js required:
 | Windows · x64 | [EXE](https://github.com/arvindell/sessiongraph/releases/latest/download/sessiongraph-win32-x64.exe) · [MSI](https://github.com/arvindell/sessiongraph/releases/latest/download/sessiongraph-win32-x64.msi) |
 | Linux · x64 | [AppImage](https://github.com/arvindell/sessiongraph/releases/latest/download/sessiongraph-linux-x64.AppImage) · [DEB](https://github.com/arvindell/sessiongraph/releases/latest/download/sessiongraph-linux-x64.deb) · [RPM](https://github.com/arvindell/sessiongraph/releases/latest/download/sessiongraph-linux-x64.rpm) |
 | Linux · ARM64 | [AppImage](https://github.com/arvindell/sessiongraph/releases/latest/download/sessiongraph-linux-arm64.AppImage) · [DEB](https://github.com/arvindell/sessiongraph/releases/latest/download/sessiongraph-linux-arm64.deb) · [RPM](https://github.com/arvindell/sessiongraph/releases/latest/download/sessiongraph-linux-arm64.rpm) |
+
+</details>
+
+### Search past sessions with MCP
+
+Add `ssg mcp` to your MCP client’s configuration:
+
+```json
+{
+  "mcpServers": {
+    "sessiongraph": { "command": "ssg", "args": ["mcp"] }
+  }
+}
+```
+
+Try asking: “Search my OpenCode sessions for why we chose SQLite.” [MCP tools →](docs/cli.md#query-from-an-agent)
+
+### Background imports
+
+To keep importing with the desktop app closed, run:
+
+```sh
+ssg sources setup --auto-import on
+ssg watch
+```
+
+Leave the terminal open or press Ctrl+C to stop. On macOS or Linux, replace `ssg watch` with this to run in the background:
+
+```sh
+nohup ssg watch > "$HOME/sessiongraph-watch.log" 2>&1 < /dev/null &
+echo "Watcher PID: $!"
+```
+
+Check with `ssg status`. Stop with `kill <PID>`.
 
 ### Harness support
 
@@ -63,17 +98,6 @@ Or download an installer — no Node.js required:
 | <img src="public/sources/continue.svg" width="14" alt=""/> **Continue** | IDE and CLI sessions |
 
 Also supports OpenClaw, Hermes, Kiro, Mux, and more. [Full source list and coverage →](docs/import-coverage.md)
-
-### Develop
-
-Use **Node.js 24+** and the pnpm version pinned in `package.json`.
-
-```sh
-pnpm install
-portless sessiongraph pnpm dev
-```
-
-`pnpm desktop:dev` runs the native app. `pnpm test` runs the tests.
 
 ### License
 
