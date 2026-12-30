@@ -84,7 +84,7 @@ function laneGroups(sessions: Session[], projects: Project[], grouping?: GraphGr
   return { groups, labelFor, isWorktree };
 }
 
-function assignSlots(groups: Map<string, Session[]>, previous?: Graph) {
+function assignSlots(groups: Map<string, Session[]>, previous?: Graph, grouping?: GraphGrouping) {
   const sortedGroups = [...groups].sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]));
   const slots = new Map<string, number>();
   let nextSlot = 0;
@@ -93,6 +93,29 @@ function assignSlots(groups: Map<string, Session[]>, previous?: Graph) {
     slots.set(lane.key, slot);
     nextSlot = Math.max(nextSlot, slot + 1);
   });
+  // Git metadata arrives after the initial directory layout. Keep exact matches
+  // first, then transfer vacated slots by shared session IDs, never by label.
+  if (previous && (grouping === 'worktree' || grouping === 'repository') && sortedGroups.some(([key]) => !slots.has(key))) {
+    const oldSlots = new Map<string, number>();
+    for (const lane of previous.lanes) {
+      if (groups.has(lane.key)) continue;
+      for (const node of lane.nodes) oldSlots.set(node.session.id, slots.get(lane.key)!);
+    }
+    const claimed = new Set<number>();
+    for (const [key, sessions] of sortedGroups) {
+      if (slots.has(key)) continue;
+      const counts = new Map<number, number>();
+      for (const session of sessions) {
+        const slot = oldSlots.get(session.id);
+        if (slot !== undefined && !claimed.has(slot)) counts.set(slot, (counts.get(slot) ?? 0) + 1);
+      }
+      const best = [...counts].sort(([a, n], [b, m]) => m - n || a - b)[0];
+      if (best) {
+        slots.set(key, best[0]);
+        claimed.add(best[0]);
+      }
+    }
+  }
   for (const [key] of sortedGroups) if (!slots.has(key)) slots.set(key, nextSlot++);
   if (previous) sortedGroups.sort((a, b) => slots.get(a[0])! - slots.get(b[0])!);
   return { sortedGroups, slots };
@@ -107,13 +130,13 @@ export function makeGraph(sessions: Session[], projects: Project[], previous?: G
   const end = ordered.reduce((latest, session) => Math.max(latest, sessionEnd(session)), start + 3_600_000);
   const timeFrame = previous?.nodes.length ? previous.timeFrame || { start: previous.start, end: previous.end } : { start, end };
   const { groups, labelFor, isWorktree } = laneGroups(ordered, projects, grouping);
-  const { sortedGroups, slots } = assignSlots(groups, previous);
+  const { sortedGroups, slots } = assignSlots(groups, previous, grouping);
   const lanes: Lane[] = [];
   const nodes: GraphNode[] = [];
   const byID = new Map<string, Placement>();
-  const retained = new Map<Session, { node: GraphNode; key: string }>();
+  const retained = new Map<Session, { node: GraphNode; slot: number }>();
   for (const lane of previous?.lanes ?? []) {
-    for (const node of lane.nodes) retained.set(node.session, { node, key: lane.key });
+    for (const node of lane.nodes) retained.set(node.session, { node, slot: slots.get(lane.key)! });
   }
   sortedGroups.forEach(([key, group]) => {
     const index = slots.get(key)!;
@@ -130,7 +153,7 @@ export function makeGraph(sessions: Session[], projects: Project[], previous?: G
     };
     for (const session of group) {
       const prior = retained.get(session);
-      if (prior?.key === key) {
+      if (prior?.slot === index) {
         nodes.push(prior.node);
         lane.nodes.push(prior.node);
         byID.set(session.id, { node: prior.node, lane, placed: true });
@@ -172,7 +195,7 @@ function placeBranches(ordered: Session[], byID: Map<string, Placement>, previou
   // Newly discovered ancestors can add links without moving an existing branch.
   for (const lane of previous?.lanes || []) for (const old of lane.nodes) {
     const entry = byID.get(old.session.id);
-    if (entry && entry.lane.key === lane.key) {
+    if (entry && (entry.lane.key === lane.key || (lane.slot !== undefined && entry.lane.slot === lane.slot))) {
       entry.node.position[1] = old.position[1];
       entry.node.position[2] = old.position[2];
       entry.placed = true;

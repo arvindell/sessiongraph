@@ -10,6 +10,34 @@ import { blankSession } from '../server/adapters/common';
 import { annotateGitCheckouts } from '../server/git-checkouts';
 import { shareGraph } from '../src/share-graph';
 
+test('deferred Git metadata preserves the busiest directory’s slot, color and branch positions', () => {
+  for (const mode of ['worktree', 'repository'] as const) {
+    const sessions = ['/app/src', '/app', '/app', '/app', '', '', '/other/app']
+      .map((path, i) => blankSession('codex', String(i), path));
+    sessions[2].parentID = sessions[1].id;
+    const first = makeGraph(sessions, [], undefined, mode);
+    const center = first.lanes[0];
+    assert.equal(center.nodes.length, 3);
+    const positions = center.nodes.map(node => [...node.position]);
+    for (const session of sessions.slice(0, 4)) {
+      session.checkout = { worktree: '/app', repository: 'repo', repositoryLabel: 'app' };
+    }
+    const resolved = makeGraph(sessions, [], first, mode);
+    const merged = resolved.lanes[0];
+    assert.notEqual(merged.key, center.key);
+    assert.equal(merged.nodes.length, 4);
+    assert.equal(merged.slot, 0);
+    assert.equal(merged.color, center.color);
+    assert.deepEqual(merged.nodes.slice(1).map(node => node.position), positions);
+    assert.equal(resolved.lanes[1].key, first.lanes[1].key);
+    assert.equal(resolved.lanes[2].slot, first.lanes.find(l => l.nodes[0].session === sessions[6])!.slot);
+
+    const split = makeGraph(sessions.map(s => ({ ...s, checkout: undefined })), [], resolved, mode);
+    assert.equal(split.lanes[0].key, center.key);
+    assert.equal(new Set(split.lanes.map(lane => lane.slot)).size, split.lanes.length);
+  }
+});
+
 test('repository grouping combines checkouts; worktree grouping combines subdirectories only', async t => {
   const temporary = await mkdtemp(join(tmpdir(), 'sessiongraph-grouping-'));
   t.after(() => rm(temporary, { recursive: true, force: true }));
